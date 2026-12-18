@@ -61,6 +61,10 @@ atlispcc decompile <input.fas> [output.lsp]                      # FAS → Lisp
 atlispcc disasm <input.fas> [output.lasm]                        # FAS → bytecode listing
 atlispcc asm <input.lasm> [output.fas]                           # .lasm → FAS
 atlispcc validate <input.lsp>                                    # validate syntax
+atlispcc check|verify <paths...> [--json] [--sarif] [--strict]   # source/artifact safety gate
+atlispcc run <file.lsp...> [--eval EXPR] [--print]               # headless run (engine/ SBCL)
+atlispcc test <files|dirs...> [--json] [--stop-on-error]         # headless tests (assert*)
+atlispcc bundle <pkg|pkg.lsp|file.lsp> [-o OUT] [--format vlx|fas|both]  # resolve deps + pack
 atlispcc link [-o OUTPUT] <input.fas> <input.fas> [...] [--merge-top-level]  # link FAS files
 atlispcc merge <a.lsp> <b.lsp> [...] -o merged.fas               # merge sources (keeps top-level forms)
 atlispcc build-vlx <input...> -o output.vlx [--export ...]       # build a VRTLIB-1 VLX
@@ -217,22 +221,64 @@ Success prints `[PASS] <file>`; failures list each problem.
 
 ### roundtrip — round-trip smoke test
 
-One-command self-check per `.lsp`: `compile → decompile → validate → compare`.
+One-command self-check per `.lsp`:
+`compile → decompile → validate → recompile → compare`.
 
 ```sh
-atlispcc roundtrip app.lsp          # O0
+atlispcc roundtrip app.lsp          # O0 (default CLI pipeline)
 atlispcc roundtrip app.lsp -O2      # with optimization
 atlispcc roundtrip app.lsp -O2 --keep   # keep intermediates and print their paths
+atlispcc roundtrip app.lsp --pipeline bare  # legacy bare in-memory pipeline
 ```
 
-- **Pipeline**: deliberately uses the "bare in-memory pipeline" (the same one as the
-  test suite) — top-level expressions (`setq`/`princ` outside defuns) stay in seg0
-  bytecode so the decompiler can recover their strings. The CLI `compile` pipeline
-  puts them into seg1 module code, where a top-level `princ` decompiles to `nil`.
+- **Pipeline**: defaults to `cli` (same as `atlispcc compile`) — top-level expressions
+  live in seg1 module code and the decompiler restores top-level `setq`/`set`/`princ`/
+  `if`/`while` forms. `--pipeline bare` selects the legacy in-memory pipeline.
+- The decompiled source is also validated and recompiled (`decompiled → compile: OK/FAIL`).
 - The report lists defun/string counts for the original and the decompiled output,
   plus missing/extra items and every string.
-- Exit code: 0 = PASS, 1 = FAIL (differences, validation failure, or a compile /
-  decompile exception).
+- Exit code: 0 = PASS, 1 = FAIL (differences, validation failure, recompile failure,
+  or a compile/decompile exception).
+
+### check / verify — unified source/artifact safety gate
+
+```sh
+atlispcc check app.lsp app.fas app.vlx --json
+atlispcc verify out.vlx --sarif --report check.json
+atlispcc check app.lsp --strict       # warnings become failures
+```
+
+- `.lsp`: `tools.validate` + compile + bytecode verification;
+- `.fas`: `verify_fas`; `.zelx`: recover to FAS then verify; `.vlx`: structure check
+  + every FAS member verified;
+- text / JSON / SARIF 2.1.0 output; `--strict` upgrades warnings to failures.
+
+### run / test — headless execution via `engine/` (SBCL)
+
+```sh
+atlispcc run calc.lsp --eval "(double 21)"
+atlispcc run calc.lsp --print
+atlispcc test tests/lsp-tests/ --json --report test-report.json
+```
+
+Test files can use the engine built-ins `(assert ...)`, `(assert-true ...)`,
+`(assert-nil ...)` and `(assert-equal expected actual [msg])`. `test` runs each file
+in an isolated engine process (requires `sbcl`; override with `ATLISP_SBCL` /
+`ATLISP_ENGINE`).
+
+### bundle — dependency resolution and self-contained packaging
+
+```sh
+atlispcc bundle packages/at-text -o dist/at-text.vlx
+atlispcc bundle packages/at-text --format both -o dist/at-text
+atlispcc bundle myapp.lsp --lib-root ../lib/src -o myapp.vlx
+```
+
+Resolves `pkg.lsp` `:REQUIRED` / `:DEPENDS-ON` packages (`--search-path`), scans
+`(require 'ns:*)` forms and collects `../lib/src/<ns>/*.lsp` (`--lib-root`,
+auto-detected), neutralizes resolved `(require ...)` calls, and packs the merged
+sources (plus resources) into a `.fas` or VRTLIB-1 `.vlx`. Supports `--dry-run`,
+`--keep-source`, `--json` / `--report`.
 - Note: `-O3` runs `RemoveDeadFuncs`, which drops unreferenced non-command
   functions; they disappear from the decompiled output by design. Use `-O0`/`-O2`
   when you need a complete per-function round trip.
@@ -606,8 +652,9 @@ this project emits plain `.lsp` text.
 
 ## Limitations
 
-- External dependencies (other `.fas`, `.vlx`, `.arx`, `.dcl`, `.odcl`, `.lsp` files)
-  are not packaged automatically
+- `bundle` packages `pkg.lsp` dependencies, `(require 'ns:*)` library namespaces and
+  resource files automatically, but does not resolve non-Lisp binary dependencies
+  such as `.arx` / `.odcl`
 - Some behavior is inferred from bytecode rather than recovered from original source
 - Output may require manual cleanup
 

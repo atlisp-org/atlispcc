@@ -1,13 +1,13 @@
 """往返冒烟测试 — `atlispcc roundtrip <lsp> [-O N]`。
 
-compile → decompile → validate → compare 一键自检。
+compile → decompile → validate → recompile → compare 一键自检。
 
-管线说明: 有意使用「裸内存管线」（与 tests/test_compile_decompile.py
-`compile_and_decompile` 同款），而非顶层表达式进入 seg1 模块代码的 CLI 管线。
-后者会把 defun 外的 ``(princ "...")`` 等顶层表达式编译进 seg1 模块代码，
-反编译后退化为 nil，导致字符串比对误报。roundtrip 定位是代码生成回归自检，
-产物直接用 `atlispcc compile` 构建。
+管线：
+- ``cli``（默认，与 `atlispcc compile` 一致）：顶层表达式进入 seg1 模块代码，
+  反编译器现已还原顶层表达式，适合验证真实产物（含混合文件/顶层 setq/princ）。
+- ``bare``（保持兼容）：裸内存管线，顶层表达式留在 seg0，供旧测试/回归使用。
 """
+
 import os
 import shutil
 import sys
@@ -75,18 +75,14 @@ def decompile_bytes(seg0, seg1, symtab) -> str:
         use_short_subr,
     )
 
-    fas_path = os.path.join(
-        tempfile.mkdtemp(prefix="atlispcc_roundtrip_"), "roundtrip.fas"
-    )
+    fas_path = os.path.join(tempfile.mkdtemp(prefix="atlispcc_roundtrip_"), "roundtrip.fas")
     writer = FasWriter(symtab)
     writer.write(fas_path, seg0, seg1)
 
     try:
         decomp_parser = Fas4Parser()
         fas = decomp_parser.parse(fas_path)
-        disasm = Disassembler(
-            short_subr=use_short_subr(fas.bytecode, fas.nsyms, fas.function_catalog)
-        )
+        disasm = Disassembler(short_subr=use_short_subr(fas.bytecode, fas.nsyms, fas.function_catalog))
         instructions = disasm.disassemble(fas.bytecode, fas.nsyms)
         cfa = ControlFlowAnalyzer(instructions, fas.function_catalog)
         functions = cfa.find_functions()
@@ -96,18 +92,80 @@ def decompile_bytes(seg0, seg1, symtab) -> str:
         shutil.rmtree(os.path.dirname(fas_path), ignore_errors=True)
 
 
-def roundtrip(src: str, opt_level: int = 0) -> tuple:
+def _compile_cli_fas(src: str, opt_level: int, workdir: str) -> str:
+    """按 CLI compile 管线编译源码文本，返回生成的 .fas 路径。"""
+    import contextlib
+    import io
+
+    from compiler.compile_cmd import cmd_compile
+
+    src_path = os.path.join(workdir, "source.lsp")
+    fas_path = os.path.join(workdir, "roundtrip.fas")
+    with open(src_path, "w", encoding="utf-8", newline="\n") as handle:
+        handle.write(src)
+    out_buf, err_buf = io.StringIO(), io.StringIO()
+    try:
+        with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+            cmd_compile(src_path, fas_path, opt_level=opt_level, verify=True)
+    except SystemExit as exc:
+        log = (err_buf.getvalue() or out_buf.getvalue()).strip()
+        raise ValueError(f"compile failed (exit {exc.code}): {log}") from None
+    if not os.path.isfile(fas_path):
+        raise ValueError("compile produced no output")
+    return fas_path
+
+
+def _decompile_fas_path(fas_path: str, workdir: str) -> str:
+    from decompiler.fas4_decompiler import Fas4Decompiler
+
+    out_path = os.path.join(workdir, "decompiled.lsp")
+    return Fas4Decompiler().decompile(fas_path, out_path)
+
+
+def roundtrip(src: str, opt_level: int = 0, pipeline: str = "bare") -> tuple:
     """完整往返链路。返回 (decompiled_lsp_text, compare_report, error_or_none)。"""
     from tools.compare_lsp import compare_texts
 
     try:
-        seg0, seg1, symtab = _compile_to_fas(src, opt_level=opt_level)
-        decompiled = decompile_bytes(seg0, seg1, symtab)
+        if pipeline == "cli":
+            workdir = tempfile.mkdtemp(prefix="atlispcc_roundtrip_cli_")
+            try:
+                fas_path = _compile_cli_fas(src, opt_level, workdir)
+                decompiled = _decompile_fas_path(fas_path, workdir)
+            finally:
+                shutil.rmtree(workdir, ignore_errors=True)
+        else:
+            seg0, seg1, symtab = _compile_to_fas(src, opt_level=opt_level)
+            decompiled = decompile_bytes(seg0, seg1, symtab)
     except Exception as e:  # noqa: BLE001
         return "", {"ok": False, "error": f"{type(e).__name__}: {e}"}, str(e)
 
     report = compare_texts(src, decompiled)
     return decompiled, report, None
+
+
+def _recompile_ok(decompiled: str) -> Tuple[bool, str]:
+    """验证反编译文本可再次通过 validate 与 CLI compile。"""
+    from tools.validate import validate_file
+
+    workdir = tempfile.mkdtemp(prefix="atlispcc_roundtrip_recompile_")
+    try:
+        dec_path = os.path.join(workdir, "decompiled.lsp")
+        with open(dec_path, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(decompiled)
+        try:
+            validate_ok = validate_file(pathlib.Path(dec_path))
+        except Exception as exc:  # noqa: BLE001
+            return False, f"validate error: {exc}"
+        if not validate_ok:
+            return False, "decompiled source failed validate"
+        try:
+            _compile_cli_fas(decompiled, 0, workdir)
+        except Exception as exc:  # noqa: BLE001
+            return False, str(exc)
+        return True, ""
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
 
 
 def _read_source(source: str) -> str:
@@ -119,15 +177,15 @@ def _read_source(source: str) -> str:
     return source
 
 
-def run_roundtrip(source: str, opt_level: int = 0, keep: bool = False) -> int:
-    """CLI 入口: 编译 → 反编译 → 校验 → 比对。返回 0 通过 / 1 存在差异。
+def run_roundtrip(source: str, opt_level: int = 0, keep: bool = False, pipeline: str = "cli") -> int:
+    """CLI 入口: 编译 → 反编译 → 校验 → 再编译 → 比对。返回 0 通过 / 1 存在差异。
 
     keep 为 True 时把 .fas 与反编译 .lsp 写到系统临时目录并打印路径。
     """
     from tools.validate import validate_file
 
     src = _read_source(source)
-    decompiled, report, err = roundtrip(src, opt_level=opt_level)
+    decompiled, report, err = roundtrip(src, opt_level=opt_level, pipeline=pipeline)
     if err:
         print(f"Roundtrip error: {err}", file=sys.stderr)
         traceback.print_exc(file=sys.stderr)
@@ -141,9 +199,14 @@ def run_roundtrip(source: str, opt_level: int = 0, keep: bool = False) -> int:
             print(f"  validate error: {e}")
             validate_ok = False
 
-    print(f"Roundtrip: {source}")
+    recompile_ok, recompile_err = _recompile_ok(decompiled)
+
+    print(f"Roundtrip: {source} (pipeline={pipeline})")
     print("  compile → decompile: OK")
     print(f"  validate source:     {'OK' if validate_ok else 'FAIL'}")
+    print(f"  decompiled → compile: {'OK' if recompile_ok else 'FAIL'}")
+    if not recompile_ok and recompile_err:
+        print(f"    {recompile_err}")
     print(
         f"  defuns:  {len(report['original_defuns'])} → {len(report['decompiled_defuns'])}"
         f"  (missing={len(report['missing_defuns'])}, extra={len(report['extra_defuns'])})"
@@ -157,18 +220,22 @@ def run_roundtrip(source: str, opt_level: int = 0, keep: bool = False) -> int:
     for s in report["missing_defuns"]:
         print(f"    missing defun: {s}")
 
-    ok = bool(report.get("ok") and validate_ok)
+    ok = bool(report.get("ok") and validate_ok and recompile_ok)
     print(f"Result: {'PASS' if ok else 'FAIL'}")
 
     if keep:
         tmpdir = tempfile.mkdtemp(prefix="atlispcc_roundtrip_")
         fas_path = os.path.join(tmpdir, "roundtrip.fas")
         decomp_path = os.path.join(tmpdir, "decompiled.lsp")
-        from compiler.fas_writer import FasWriter
+        if pipeline == "cli":
+            _compile_cli_fas(src, opt_level, tmpdir)
+            # _compile_cli_fas 生成 roundtrip.fas；确保路径名为 roundtrip.fas
+        else:
+            from compiler.fas_writer import FasWriter
 
-        seg0, seg1, symtab = _compile_to_fas(src, opt_level=opt_level)
-        writer = FasWriter(symtab)
-        writer.write(fas_path, seg0, seg1)
+            seg0, seg1, symtab = _compile_to_fas(src, opt_level=opt_level)
+            writer = FasWriter(symtab)
+            writer.write(fas_path, seg0, seg1)
         with open(decomp_path, "w", encoding="utf-8") as f:
             f.write(decompiled)
         print(f"artifacts: {decomp_path}")
@@ -182,6 +249,12 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser(description="FAS4 往返冒烟测试")
     ap.add_argument("source", help=".lsp 源文件")
     ap.add_argument("-O", "--opt", type=int, default=0, choices=[0, 1, 2, 3])
+    ap.add_argument(
+        "--pipeline",
+        choices=["cli", "bare"],
+        default="cli",
+        help="compile pipeline: cli (default) or bare in-memory",
+    )
     ap.add_argument("--keep", action="store_true", help="保留中间 .fas 与反编译 .lsp")
     args = ap.parse_args()
-    sys.exit(run_roundtrip(args.source, opt_level=args.opt, keep=args.keep))
+    sys.exit(run_roundtrip(args.source, opt_level=args.opt, keep=args.keep, pipeline=args.pipeline))

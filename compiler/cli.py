@@ -45,7 +45,14 @@ from compiler.analyzer import analyze
 from compiler.linker import link_fas
 from compiler.vlx_builder import build_vlx
 from compiler.info_cmd import cmd_info
-from decompiler.fas4_decompiler import Fas4Parser, Disassembler, ControlFlowAnalyzer, LispGenerator, is_compact_stub, use_short_subr
+from decompiler.fas4_decompiler import (
+    Fas4Parser,
+    Disassembler,
+    ControlFlowAnalyzer,
+    LispGenerator,
+    is_compact_stub,
+    use_short_subr,
+)
 from tools.validate import validate_file
 
 
@@ -75,7 +82,6 @@ from compiler.top_lambda import (
     _rewrite_top_lambda_binds,
     _tl_kwote_lambdas,
 )
-
 
 
 def cmd_decompile(source: str, output: str = "") -> str:
@@ -130,6 +136,7 @@ def cmd_assemble(source: str, output: str = "", date=None, salt=None) -> str:
 
     with open(source, "rb") as f:
         from core.fas_core import decode_source_text
+
         text = decode_source_text(f.read())
     output = output or source.replace(".lasm", ".fas")
     assemble_lasm(text, output, date=date, salt=salt)
@@ -202,10 +209,16 @@ def cmd_analyze(
     return 0
 
 
-def cmd_link(inputs: list, output: str, verbose: bool = False, encoding: str = "ansi",
-             date=None, salt=None, merge_top_level: bool = False) -> str:
-    return link_fas(inputs, output, verbose, encoding=encoding, date=date, salt=salt,
-                    merge_top_level=merge_top_level)
+def cmd_link(
+    inputs: list,
+    output: str,
+    verbose: bool = False,
+    encoding: str = "ansi",
+    date=None,
+    salt=None,
+    merge_top_level: bool = False,
+) -> str:
+    return link_fas(inputs, output, verbose, encoding=encoding, date=date, salt=salt, merge_top_level=merge_top_level)
 
 
 def _validate_build_options(parser_obj, args) -> None:
@@ -278,8 +291,7 @@ def main():
     p_compile.add_argument(
         "--date",
         default="",
-        help="pin the FAS trailer build stamp (M/D/YY) for reproducible builds "
-        "(default: today)",
+        help="pin the FAS trailer build stamp (M/D/YY) for reproducible builds " "(default: today)",
     )
     p_compile.add_argument(
         "--salt",
@@ -298,7 +310,8 @@ def main():
     p_info.add_argument("source", help="input .fas / .zelx / .vlx file")
     p_info.add_argument("--json", action="store_true", help="print machine-readable JSON instead of text")
     p_info.add_argument(
-        "--encoding", default="ansi",
+        "--encoding",
+        default="ansi",
         help="encoding for VLX member names / LOAD spec (default: ansi=system codepage)",
     )
 
@@ -334,10 +347,142 @@ def main():
         action="store_true",
         help="keep intermediate .fas and decompiled .lsp in a temp dir and print their paths",
     )
+    p_roundtrip.add_argument(
+        "--pipeline",
+        choices=["cli", "bare"],
+        default="cli",
+        help="compile pipeline: cli (default, seg1 module code) or bare in-memory",
+    )
 
     # validate
     p_validate = sub.add_parser("validate", aliases=["v"], help="Validate .lsp syntax")
     p_validate.add_argument("source", help="input .lsp file")
+
+    # check / verify: unified safety gate for .lsp/.fas/.zelx/.vlx
+    p_check = sub.add_parser(
+        "check",
+        aliases=["verify"],
+        help="Check .lsp/.fas/.zelx/.vlx (validate + bytecode verification)",
+    )
+    p_check.add_argument("paths", nargs="+", help="input files (.lsp/.fas/.zelx/.vlx)")
+    p_check.add_argument(
+        "--json",
+        dest="json_out",
+        action="store_true",
+        help="print machine-readable JSON report",
+    )
+    p_check.add_argument(
+        "--sarif",
+        action="store_true",
+        help="print SARIF 2.1.0 report (for CI code scanning)",
+    )
+    p_check.add_argument(
+        "--strict",
+        action="store_true",
+        help="treat warnings as failures (non-zero exit code)",
+    )
+    p_check.add_argument(
+        "--encoding",
+        default="ansi",
+        help="encoding for source compile / VLX member names (default: ansi)",
+    )
+    p_check.add_argument(
+        "--report",
+        default="",
+        help="also write the JSON report to this path",
+    )
+
+    # run: headless AutoLISP execution via engine/ (SBCL)
+    p_run = sub.add_parser(
+        "run",
+        help="Execute .lsp file(s) without CAD via the bundled SBCL engine",
+    )
+    p_run.add_argument("files", nargs="*", help="input .lsp files (loaded in order)")
+    p_run.add_argument(
+        "--eval",
+        "-e",
+        action="append",
+        default=[],
+        help="evaluate an AutoLISP expression after loading files and print its result " "(repeatable)",
+    )
+    p_run.add_argument(
+        "--print", dest="print_last", action="store_true", help="print the last loaded file's final value"
+    )
+    p_run.add_argument("--engine", default="", help="path to engine/ (default: auto-detect)")
+    p_run.add_argument("--sbcl", default="", help="sbcl executable (default: sbcl / ATLISP_SBCL)")
+    p_run.add_argument("--timeout", type=float, default=60.0, help="timeout in seconds (default 60)")
+
+    # test: run .lsp test files headlessly (one isolated engine process per file)
+    p_test = sub.add_parser(
+        "test",
+        help="Run .lsp test files headlessly via the bundled SBCL engine",
+    )
+    p_test.add_argument("paths", nargs="+", help=".lsp test files or directories")
+    p_test.add_argument("--engine", default="", help="path to engine/ (default: auto-detect)")
+    p_test.add_argument("--sbcl", default="", help="sbcl executable (default: sbcl / ATLISP_SBCL)")
+    p_test.add_argument("--timeout", type=float, default=60.0, help="timeout per file (seconds)")
+    p_test.add_argument("--stop-on-error", action="store_true", help="stop at first failure")
+    p_test.add_argument("--json", dest="json_out", action="store_true", help="print JSON report")
+    p_test.add_argument("--report", default="", help="write JSON report to path")
+
+    # bundle: package dependency resolution + self-contained FAS/VLX packaging
+    p_bundle = sub.add_parser(
+        "bundle",
+        help="Resolve pkg.lsp dependencies / (require ...) library namespaces and bundle into .fas/.vlx",
+    )
+    p_bundle.add_argument("source", help="package directory, pkg.lsp, or a single .lsp file")
+    p_bundle.add_argument("-o", "--output", default="", help="output .vlx/.fas path")
+    p_bundle.add_argument(
+        "--format",
+        choices=["auto", "vlx", "fas", "both"],
+        default="auto",
+        help="output format (default: auto from -o extension, else vlx)",
+    )
+    p_bundle.add_argument(
+        "-O", "--opt", type=int, default=0, choices=[0, 1, 2, 3], help="optimization level (default: 0)"
+    )
+    p_bundle.add_argument(
+        "--encoding", default="ansi", help="string/symbol encoding for FAS/VLX output (default: ansi)"
+    )
+    p_bundle.add_argument(
+        "--search-path",
+        action="append",
+        default=[],
+        dest="search_paths",
+        help="extra directory to search for dependency packages (repeatable)",
+    )
+    p_bundle.add_argument("--lib-root", default="", help="path to @lisp lib src/ (default: auto-detect ../lib/src)")
+    p_bundle.add_argument(
+        "--no-deps", action="store_true", help="do not resolve pkg.lsp :REQUIRED/:DEPENDS-ON packages"
+    )
+    p_bundle.add_argument("--no-lib", action="store_true", help="do not resolve (require 'ns:*) library namespaces")
+    p_bundle.add_argument(
+        "--allow-missing-lib", action="store_true", help="warn instead of failing on unresolved library references"
+    )
+    p_bundle.add_argument("--dry-run", action="store_true", help="resolve and report sources without compiling")
+    p_bundle.add_argument("--keep-source", default="", help="write the merged bundle source to this path")
+    p_bundle.add_argument("--export", nargs="*", default=[], help="VLX exported symbols (vl-doc-export stub)")
+    p_bundle.add_argument(
+        "--no-protected", dest="protected", action="store_false", help="write (:protected) instead of (:protected . T)"
+    )
+    p_bundle.add_argument(
+        "--no-active-x", dest="active_x", action="store_false", help="write (:active-x) instead of (:active-x . T)"
+    )
+    p_bundle.add_argument(
+        "--no-separate-namespace",
+        dest="separate_namespace",
+        action="store_false",
+        help="write (:separate-namespace) instead of the dotted T form",
+    )
+    p_bundle.add_argument("--no-verify", dest="verify", action="store_false", help="skip post-compile verification")
+    p_bundle.add_argument("--json", dest="json_out", action="store_true", help="print the bundle report as JSON")
+    p_bundle.add_argument("--report", default="", help="write the JSON bundle report to this path")
+    p_bundle.add_argument("--date", default="", help="pin the FAS build stamp (M/D/YY) for reproducible builds")
+    p_bundle.add_argument(
+        "--salt",
+        default="",
+        help="container salt: 'deterministic', 'seed:<n>', 'hex:<6..10 bytes>', or an integer seed",
+    )
 
     # build zelx: .lsp/.fas → .zelx (ZWCAD)
     p_zelx = sub.add_parser("zelx", help="Build .zelx from .lsp/.fas (ZWCAD)")
@@ -361,11 +506,10 @@ def main():
     p_asm.add_argument("source", help="input .lasm file")
     p_asm.add_argument("output", nargs="?", default="", help="output file (optional)")
     p_asm.add_argument("--zelx", action="store_true", help="assemble to ZWCAD .zelx")
+    p_asm.add_argument("--date", default="", help="pin the FAS build stamp (M/D/YY) for reproducible builds")
     p_asm.add_argument(
-        "--date", default="", help="pin the FAS build stamp (M/D/YY) for reproducible builds"
-    )
-    p_asm.add_argument(
-        "--salt", default="",
+        "--salt",
+        default="",
         help="container salt: 'deterministic', 'seed:<n>', 'hex:<6..10 bytes>', or an integer seed",
     )
 
@@ -375,20 +519,19 @@ def main():
     p_link.add_argument("-o", "--output", default="", help="output .fas file")
     p_link.add_argument("--verbose", "-v", action="store_true", help="verbose output")
     p_link.add_argument(
-        "--merge-top-level", action="store_true",
-        help="also merge top-level expressions (simple linear forms only; "
-             "rejects if/while/let/command module code)",
+        "--merge-top-level",
+        action="store_true",
+        help="also merge top-level expressions (simple linear forms only; " "rejects if/while/let/command module code)",
     )
     p_link.add_argument(
         "--encoding",
         default="ansi",
         help="string/symbol encoding for linked FAS output (default: ansi=system codepage)",
     )
+    p_link.add_argument("--date", default="", help="pin the FAS build stamp (M/D/YY) for reproducible builds")
     p_link.add_argument(
-        "--date", default="", help="pin the FAS build stamp (M/D/YY) for reproducible builds"
-    )
-    p_link.add_argument(
-        "--salt", default="",
+        "--salt",
+        default="",
         help="container salt: 'deterministic', 'seed:<n>', 'hex:<6..10 bytes>', or an integer seed",
     )
 
@@ -402,37 +545,43 @@ def main():
     )
     p_merge.add_argument("-o", "--output", default="", help="output .fas file")
     p_merge.add_argument(
-        "-O", type=int, default=0, choices=[0, 1, 2, 3],
+        "-O",
+        type=int,
+        default=0,
+        choices=[0, 1, 2, 3],
         help="optimization level (default: 0)",
     )
     p_merge.add_argument(
-        "--encoding", default="ansi",
+        "--encoding",
+        default="ansi",
         help="string/symbol encoding for FAS output (default: ansi=system codepage)",
     )
     p_merge.add_argument(
-        "--keep-source", default="",
+        "--keep-source",
+        default="",
         help="write the merged .lsp to this path (useful for inspection/reuse)",
     )
     p_merge.add_argument(
-        "--report", default="",
+        "--report",
+        default="",
         help="write a structured compilation report (JSON) to the given path",
     )
+    p_merge.add_argument("--analyze", action="store_true", help="show compilation analysis report")
     p_merge.add_argument(
-        "--analyze", action="store_true", help="show compilation analysis report"
-    )
-    p_merge.add_argument(
-        "--no-verify", dest="verify", action="store_false",
+        "--no-verify",
+        dest="verify",
+        action="store_false",
         help="skip post-compile verification",
     )
     p_merge.add_argument(
-        "--allow-lossy-fas", action="store_true",
+        "--allow-lossy-fas",
+        action="store_true",
         help="allow .fas inputs: they are decompiled and lose top-level expressions",
     )
+    p_merge.add_argument("--date", default="", help="pin the FAS build stamp (M/D/YY) for reproducible builds")
     p_merge.add_argument(
-        "--date", default="", help="pin the FAS build stamp (M/D/YY) for reproducible builds"
-    )
-    p_merge.add_argument(
-        "--salt", default="",
+        "--salt",
+        default="",
         help="container salt: 'deterministic', 'seed:<n>', 'hex:<6..10 bytes>', or an integer seed",
     )
 
@@ -441,38 +590,39 @@ def main():
     p_vlx.add_argument("inputs", nargs="*", help="input .fas/.dcl/.txt members")
     p_vlx.add_argument("--prv", default="", help="Visual LISP application file (.prv) instead of inputs")
     p_vlx.add_argument("-o", "--output", default="", help="output .vlx file")
-    p_vlx.add_argument("--export", nargs="*", default=[], help="functions exported to the host namespace (vl-doc-export)")
+    p_vlx.add_argument(
+        "--export", nargs="*", default=[], help="functions exported to the host namespace (vl-doc-export)"
+    )
     p_vlx.add_argument(
         "--encoding",
         default="ansi",
         help="encoding for the LOAD spec text and member names (default: ansi=system codepage)",
     )
     p_vlx.add_argument(
-        "--no-protected", dest="protected", action="store_false",
+        "--no-protected",
+        dest="protected",
+        action="store_false",
         help="write (:protected) instead of (:protected . T) in the LOAD spec",
     )
     p_vlx.add_argument(
-        "--no-active-x", dest="active_x", action="store_false",
+        "--no-active-x",
+        dest="active_x",
+        action="store_false",
         help="write (:active-x) instead of (:active-x . T) in the LOAD spec",
     )
     p_vlx.add_argument(
-        "--no-separate-namespace", dest="separate_namespace", action="store_false",
+        "--no-separate-namespace",
+        dest="separate_namespace",
+        action="store_false",
         help="write (:separate-namespace) instead of the dotted T form",
     )
+    p_vlx.add_argument("--workdir", default="", help="directory for compiled intermediates (default: temp dir)")
+    p_vlx.add_argument("--json", action="store_true", help="print the --prv packing report as JSON")
+    p_vlx.add_argument("--report", default="", help="write the --prv packing report (JSON) to this path")
+    p_vlx.add_argument("--date", default="", help="pin the FAS build stamp (M/D/YY) for reproducible builds")
     p_vlx.add_argument(
-        "--workdir", default="", help="directory for compiled intermediates (default: temp dir)"
-    )
-    p_vlx.add_argument(
-        "--json", action="store_true", help="print the --prv packing report as JSON"
-    )
-    p_vlx.add_argument(
-        "--report", default="", help="write the --prv packing report (JSON) to this path"
-    )
-    p_vlx.add_argument(
-        "--date", default="", help="pin the FAS build stamp (M/D/YY) for reproducible builds"
-    )
-    p_vlx.add_argument(
-        "--salt", default="",
+        "--salt",
+        default="",
         help="container salt: 'deterministic', 'seed:<n>', 'hex:<6..10 bytes>', or an integer seed",
     )
 
@@ -483,12 +633,15 @@ def main():
     p_unvlx.add_argument("--encoding", default="ansi", help="encoding used for member names (default: ansi)")
     p_unvlx.add_argument("--list", action="store_true", help="list members without writing files")
     p_unvlx.add_argument(
-        "--no-verify", dest="verify", action="store_false",
+        "--no-verify",
+        dest="verify",
+        action="store_false",
         help="skip the structural check (LOAD record / alignment / duplicate names)",
     )
     p_unvlx.add_argument(
-        "--stub", default="",
-        help="write a Lisp loader ((load \"NAME\") ...) to this path",
+        "--stub",
+        default="",
+        help='write a Lisp loader ((load "NAME") ...) to this path',
     )
 
     # project: compile every :FILES source listed in pkg.lsp (or a VLISP .prj)
@@ -521,11 +674,10 @@ def main():
     p_project.add_argument("--stop-on-error", action="store_true", help="stop at the first failure")
     p_project.add_argument("--json", action="store_true", help="print the report as JSON")
     p_project.add_argument("--report", default="", help="write the JSON report to this path")
+    p_project.add_argument("--date", default="", help="pin the FAS build stamp (M/D/YY) for reproducible builds")
     p_project.add_argument(
-        "--date", default="", help="pin the FAS build stamp (M/D/YY) for reproducible builds"
-    )
-    p_project.add_argument(
-        "--salt", default="",
+        "--salt",
+        default="",
         help="container salt: 'deterministic', 'seed:<n>', 'hex:<6..10 bytes>', or an integer seed",
     )
 
@@ -566,7 +718,7 @@ def main():
     if args.command == "roundtrip":
         from compiler.roundtrip import run_roundtrip
 
-        return run_roundtrip(args.source, opt_level=args.opt, keep=args.keep)
+        return run_roundtrip(args.source, opt_level=args.opt, keep=args.keep, pipeline=args.pipeline)
 
     if args.command in ("disasm", "disassemble"):
         cmd_disassemble(args.source, args.output)
@@ -578,6 +730,7 @@ def main():
 
             with open(args.source, "rb") as f:
                 from core.fas_core import decode_source_text
+
                 text = decode_source_text(f.read())
             output = args.output or args.source.replace(".lasm", ".zelx")
             assemble_lasm_zelx(text, output)
@@ -593,6 +746,71 @@ def main():
 
     if args.command in ("validate", "v"):
         return cmd_validate(args.source)
+
+    if args.command in ("check", "verify"):
+        from compiler.check_cmd import run_check
+
+        return run_check(
+            args.paths,
+            json_out=args.json_out,
+            sarif=args.sarif,
+            strict=args.strict,
+            report_path=args.report,
+            encoding=args.encoding,
+        )
+
+    if args.command == "run":
+        from compiler.engine_cmd import run_cli
+
+        return run_cli(
+            args.files,
+            evals=args.eval,
+            print_last=args.print_last,
+            engine_dir=args.engine,
+            sbcl=args.sbcl,
+            timeout=args.timeout,
+        )
+
+    if args.command == "test":
+        from compiler.engine_cmd import test_cli
+
+        return test_cli(
+            args.paths,
+            engine_dir=args.engine,
+            sbcl=args.sbcl,
+            timeout=args.timeout,
+            stop_on_error=args.stop_on_error,
+            json_out=args.json_out,
+            report_path=args.report,
+        )
+
+    if args.command == "bundle":
+        from compiler.bundle_cmd import run_bundle
+
+        _validate_build_options(p_bundle, args)
+        return run_bundle(
+            args.source,
+            output=args.output,
+            fmt=args.format,
+            opt_level=args.opt,
+            encoding=args.encoding,
+            verify=args.verify,
+            date=args.date or None,
+            salt=args.salt or None,
+            search_paths=args.search_paths,
+            lib_root=args.lib_root,
+            no_deps=args.no_deps,
+            no_lib=args.no_lib,
+            allow_missing_lib=args.allow_missing_lib,
+            dry_run=args.dry_run,
+            keep_source=args.keep_source,
+            exports=args.export,
+            protected=args.protected,
+            active_x=args.active_x,
+            separate_namespace=args.separate_namespace,
+            json_out=args.json_out,
+            report_path=args.report,
+        )
 
     if args.command == "zelx":
         from tools.zelx_build import build_zelx
@@ -619,9 +837,15 @@ def main():
             base = args.inputs[-1].rsplit(".", 1)[0]
             output = f"{base}_linked.fas"
         _validate_build_options(p_link, args)
-        cmd_link(args.inputs, output, args.verbose, args.encoding,
-                 date=args.date or None, salt=args.salt or None,
-                 merge_top_level=args.merge_top_level)
+        cmd_link(
+            args.inputs,
+            output,
+            args.verbose,
+            args.encoding,
+            date=args.date or None,
+            salt=args.salt or None,
+            merge_top_level=args.merge_top_level,
+        )
         return 0
 
     if args.command == "merge":
@@ -700,13 +924,12 @@ def main():
         if args.list:
             for index, member in enumerate(archive.members()):
                 print(
-                    f"{index}: {member.display_name(args.encoding)}  tag={member.tag}  "
-                    f"size={len(member.payload)}"
+                    f"{index}: {member.display_name(args.encoding)}  tag={member.tag}  " f"size={len(member.payload)}"
                 )
             return 0
         outdir = args.outdir or os.path.join(
             os.path.dirname(os.path.abspath(args.source)),
-            os.path.splitext(os.path.basename(args.source))[0] + '_members',
+            os.path.splitext(os.path.basename(args.source))[0] + "_members",
         )
         written = unpack_vlx(args.source, outdir, encoding=args.encoding)
         for path in written:

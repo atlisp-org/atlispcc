@@ -107,11 +107,7 @@ def _find_key_values(node: Any, key: str) -> List[List[str]]:
     found: List[List[str]] = []
     if isinstance(node, list):
         if node and isinstance(node[0], str) and node[0].upper() == key:
-            vals = [
-                item[1]
-                for item in node[1:]
-                if isinstance(item, tuple) and item and item[0] == "str"
-            ]
+            vals = [item[1] for item in node[1:] if isinstance(item, tuple) and item and item[0] == "str"]
             if vals:
                 found.append(vals)
         for item in node:
@@ -127,8 +123,9 @@ def _find_key_value(node: Any, key: str) -> Optional[str]:
 def parse_pkg_manifest(text: str) -> Dict[str, Any]:
     """Parse a pkg.lsp manifest string.
 
-    Returns ``{"name": str | None, "files": [str, ...]}``. ``files`` preserves
-    the order in the manifest and de-duplicates repeated entries.
+    Returns ``{"name": str | None, "files": [str, ...], "required": [str, ...]}``.
+    ``files`` preserves the order in the manifest and de-duplicates repeated
+    entries; ``required`` merges ``:REQUIRED`` and ``:DEPENDS-ON`` values.
     """
     forms = _parse(_tokenize(text))
     files: List[str] = []
@@ -136,7 +133,17 @@ def parse_pkg_manifest(text: str) -> Dict[str, Any]:
         for item in group:
             if item not in files:
                 files.append(item)
-    return {"name": _find_key_value(forms, ":NAME"), "files": files}
+    required: List[str] = []
+    for key in (":REQUIRED", ":DEPENDS-ON"):
+        for group in _find_key_values(forms, key):
+            for item in group:
+                if item and item not in required:
+                    required.append(item)
+    return {
+        "name": _find_key_value(forms, ":NAME"),
+        "files": files,
+        "required": required,
+    }
 
 
 def _read_text(path: str) -> str:
@@ -233,8 +240,15 @@ def compile_project(
         if item["kind"] == "resource":
             report["summary"]["skipped"] += 1
             report["files"].append(
-                {"entry": entry, "source": "", "output": "", "status": "skipped",
-                 "reason": "resource", "bytes": 0, "elapsed_ms": 0}
+                {
+                    "entry": entry,
+                    "source": "",
+                    "output": "",
+                    "status": "skipped",
+                    "reason": "resource",
+                    "bytes": 0,
+                    "elapsed_ms": 0,
+                }
             )
             continue
 
@@ -271,9 +285,11 @@ def _print_text(report: Dict[str, Any]) -> None:
     for item in report["files"]:
         status = item["status"]
         if status == "ok":
-            print(f"[ok]      {os.path.basename(item['source'])} -> "
-                  f"{os.path.basename(item['output'])} ({item['bytes']} bytes, "
-                  f"{item['elapsed_ms']} ms)")
+            print(
+                f"[ok]      {os.path.basename(item['source'])} -> "
+                f"{os.path.basename(item['output'])} ({item['bytes']} bytes, "
+                f"{item['elapsed_ms']} ms)"
+            )
         elif status == "skipped":
             print(f"[skip]    {item['entry']}")
         elif status == "would-compile":
@@ -286,8 +302,7 @@ def _print_text(report: Dict[str, Any]) -> None:
                 for line in item["log"].splitlines():
                     print(f"          {line}")
     s = report["summary"]
-    print(f"Summary: {s['ok']} ok, {s['error']} error, "
-          f"{s['missing']} missing, {s['skipped']} skipped")
+    print(f"Summary: {s['ok']} ok, {s['error']} error, " f"{s['missing']} missing, {s['skipped']} skipped")
 
 
 def run_project(
@@ -304,7 +319,7 @@ def run_project(
     salt=None,
 ) -> int:
     """Compile a package and print the report. Returns a shell exit code."""
-    if str(source).lower().endswith('.prj'):
+    if str(source).lower().endswith(".prj"):
         from compiler.prj import run_prj
 
         return run_prj(

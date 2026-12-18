@@ -873,6 +873,8 @@ class LispGenerator:
         self.is_stub_format = self._detect_stub_format()
         self.gvar_table: List[Any] = []
         self.module_gvar_table: List[Any] = []
+        self._module_info_cache: Optional[Dict[str, Any]] = None
+        self._module_info_scanned: bool = False
         if self.is_stub_format:
             try:
                 from core.fas_core import build_mvar_tables
@@ -914,9 +916,15 @@ class LispGenerator:
                 continue
             b, c, d = ri[i + 1], ri[i + 2], ri[i + 3]
             if not (
-                isinstance(b, tuple) and b and b[0] == "OP_0x67"
-                and isinstance(c, tuple) and c and c[0] == "OP_0x57"
-                and isinstance(d, tuple) and d and d[0] == "OP_0x9"
+                isinstance(b, tuple)
+                and b
+                and b[0] == "OP_0x67"
+                and isinstance(c, tuple)
+                and c
+                and c[0] == "OP_0x57"
+                and isinstance(d, tuple)
+                and d
+                and d[0] == "OP_0x9"
             ):
                 continue
             setq_ops = []
@@ -925,11 +933,16 @@ class LispGenerator:
             while True:
                 if not (
                     j + 4 < len(ri)
-                    and isinstance(ri[j], tuple) and ri[j][0] == "OP_0x9"
-                    and isinstance(ri[j + 1], tuple) and ri[j + 1][0] == "OP_0x6"
-                    and isinstance(ri[j + 2], tuple) and ri[j + 2][0] == "OP_0x9"
-                    and isinstance(ri[j + 3], tuple) and ri[j + 3][0] == "FUNC_REF"
-                    and isinstance(ri[j + 4], tuple) and ri[j + 4][0] == "OP_0xa"
+                    and isinstance(ri[j], tuple)
+                    and ri[j][0] == "OP_0x9"
+                    and isinstance(ri[j + 1], tuple)
+                    and ri[j + 1][0] == "OP_0x6"
+                    and isinstance(ri[j + 2], tuple)
+                    and ri[j + 2][0] == "OP_0x9"
+                    and isinstance(ri[j + 3], tuple)
+                    and ri[j + 3][0] == "FUNC_REF"
+                    and isinstance(ri[j + 4], tuple)
+                    and ri[j + 4][0] == "OP_0xa"
                 ):
                     break
                 setq_ops.append(ri[j + 1][1])
@@ -1011,7 +1024,7 @@ class LispGenerator:
         for x in self.gvar_table:
             _collect(x)
         extra: List[Any] = []
-        for item in self.fas.symbol_slots[self.fas.nsyms:]:
+        for item in self.fas.symbol_slots[self.fas.nsyms :]:
             if isinstance(item, tuple) and len(item) == 2 and item[0] == "SYMBOL":
                 name = item[1].upper()
                 if name not in existing:
@@ -1154,6 +1167,9 @@ class LispGenerator:
         return len(self.fas.function_gvars)
 
     def generate(self, functions: List[FunctionDef], filename: str) -> str:
+        # seg1 模块代码（顶层表达式）先解析，供函数可达性过滤与顶层输出复用
+        module_info = self._analyze_module_code()
+        module_refs = module_info.get("referenced_symbols", set()) if module_info else set()
         specs = [self._analyze_function(func, idx) for idx, func in enumerate(functions)]
         self._apply_command_fallback(specs)
         self._finalize_function_names(specs)
@@ -1161,7 +1177,7 @@ class LispGenerator:
         self.needs_project_rtos_helper = self._uses_project_rtos(specs)
         self.needs_project_runtime_helpers = self._uses_project_runtime_helpers(specs)
         self._adjust_signatures_for_observed_calls(specs)
-        specs = self._filter_runnable_specs(specs)
+        specs = self._filter_runnable_specs(specs, extra_keep=module_refs)
 
         source_name = os.path.basename(filename)
         lines = [f";; Auto-decompiled from {source_name}", ";; Generated AutoLISP output", ""]
@@ -1182,11 +1198,201 @@ class LispGenerator:
         # `(if is-gcad (progn (defun C:% ...) (defun C:%% ...)))`）。
         lines = self._wrap_conditional_defuns(lines, specs)
 
+        # seg1 模块代码中的顶层表达式（setq/set/princ/if/while/...）作为顶层
+        # 形式输出，避免 decompile/roundtrip/merge 丢失初始化代码。
+        top_lines = self._emit_module_top_level(module_info)
+        if top_lines:
+            if lines and lines[-1].strip():
+                lines.append("")
+            lines.extend(top_lines)
+
         return "\n".join(lines)
 
-    def _wrap_conditional_defuns(
-        self, lines: List[str], specs: List[Dict[str, Any]]
-    ) -> List[str]:
+    # ------------------------------------------------------------------
+    # seg1 模块代码（顶层表达式）反编译
+    # ------------------------------------------------------------------
+
+    def _module_code_bytes(self) -> bytes:
+        """提取 seg1 尾部模块代码字节（资源流头 + 代码引用长度定位）。"""
+        data = self.fas.sec2_data
+        if len(data) < 13 or data[:5] != b"\x14\x01\x01\x01\x00":
+            return b""
+        if data[5:8] == b"\x32\x00\x32":
+            length = struct.unpack("<b", data[8:9])[0]
+        elif data[5:8] == b"\x32\x00\x33" and len(data) >= 16:
+            length = struct.unpack("<i", data[8:12])[0]
+        else:
+            return b""
+        if length <= 0 or length > len(data):
+            return b""
+        return data[len(data) - length :]
+
+    @staticmethod
+    def _match_module_registration(insns: List[Instruction], i: int) -> Optional[int]:
+        """识别模块代码中的函数注册组（`JUMP 0; PUSH_G b; SETQ_G c; ...`）。"""
+        j = i + 1
+        if j + 1 >= len(insns):
+            return None
+        if insns[j].op_name not in ("PUSH_G", "PUSH_G_ALT"):
+            return None
+        if insns[j + 1].op_name != "SETQ_G" or not insns[j + 1].operands:
+            return None
+        c = insns[j + 1].operands[0]
+        j += 2
+        if j < len(insns) and insns[j].op_name in ("PUSH_G", "PUSH_G_ALT") and insns[j].operands:
+            if insns[j].operands[0] != c:
+                return j
+            j += 1
+            if j < len(insns) and insns[j].op_name in ("USUBR", "FUNC"):
+                # 命令注册：PUSH_G c; USUBR(1, vl-ACAD-defun); 清理; PUSH_G c; POP
+                j += 1
+                if j < len(insns) and insns[j].op_name in ("NIL", "PUSH_NIL"):
+                    j += 1
+                if j < len(insns) and insns[j].op_name == "POP":
+                    j += 1
+                if (
+                    j < len(insns)
+                    and insns[j].op_name in ("PUSH_G", "PUSH_G_ALT")
+                    and insns[j].operands
+                    and insns[j].operands[0] == c
+                ):
+                    j += 1
+                    if j < len(insns) and insns[j].op_name == "POP":
+                        j += 1
+            elif j < len(insns) and insns[j].op_name == "POP":
+                j += 1
+        return j
+
+    def _analyze_module_code(self) -> Optional[Dict[str, Any]]:
+        """解析 seg1 模块代码，返回指令流 + 模块 gvar 槽表 + 引用符号。"""
+        if self._module_info_scanned:
+            return self._module_info_cache
+        self._module_info_scanned = True
+        mod = self._module_code_bytes()
+        if not mod:
+            self._module_info_cache = None
+            return None
+        try:
+            insns = Disassembler(short_subr=False).disassemble(
+                mod, self.fas.nsyms, sym_count=len(self.fas.symbol_slots) or None
+            )
+        except Exception:
+            self._module_info_cache = None
+            return None
+        if not insns:
+            self._module_info_cache = None
+            return None
+        max_op = 0
+        for inst in insns:
+            for op in inst.operands or []:
+                if isinstance(op, int) and op > max_op:
+                    max_op = op
+        cap = max(
+            self.fas.nsyms,
+            len(self.fas.symbol_slots) + len(self.fas.symbols) + 32,
+            max_op + 4,
+        )
+        try:
+            from core.fas_core import build_mvar_tables
+
+            rg, _fg = build_mvar_tables(self.fas.sec2_data, cap)
+        except Exception:
+            rg = []
+        skip: Set[int] = set()
+        if insns[0].op_name in ("DEFUN", "DEFUN_ALT"):
+            skip.add(0)
+        if insns[-1].op_name == "END_DEFUN":
+            skip.add(len(insns) - 1)
+        # 占位 `PUSH_G <模块注册数+1>; POP`
+        idx = 1
+        if idx + 1 < len(insns) and insns[idx].op_name in ("PUSH_G", "PUSH_G_ALT") and insns[idx + 1].op_name == "POP":
+            skip.add(idx)
+            skip.add(idx + 1)
+            idx += 2
+        i = idx
+        while i < len(insns):
+            inst = insns[i]
+            if inst.op_name in ("JUMP", "JUMP_ALT") and inst.operands and inst.operands[0] == 0:
+                end = self._match_module_registration(insns, i)
+                if end is not None and end > i:
+                    skip.update(range(i, end))
+                    i = end
+                    continue
+            i += 1
+        clean = [
+            (Instruction(inst.offset, inst.opcode, "NOP", [], inst.size, inst.comment) if n in skip else inst)
+            for n, inst in enumerate(insns)
+        ]
+
+        def slot_symbol(slot: int) -> Optional[str]:
+            if 0 <= slot < len(rg):
+                item = rg[slot]
+                sym = self._extract_symbol_text(item)
+                if sym:
+                    return sym
+                txt = self._extract_text(item)
+                if isinstance(txt, str) and item and item[0] == "STRING":
+                    return txt
+            return None
+
+        referenced: Set[str] = set()
+        for n, inst in enumerate(clean):
+            if n in skip:
+                continue
+            if inst.op_name in ("USUBR", "FUNC") and len(inst.operands) >= 2:
+                name = slot_symbol(inst.operands[1])
+                if name:
+                    referenced.add(name.lower())
+            elif inst.op_name in ("PUSH_VALUE", "PUSH_G", "PUSH_G_ALT") and inst.operands:
+                name = slot_symbol(inst.operands[0])
+                if name:
+                    referenced.add(name.lower())
+        info = {
+            "instructions": clean,
+            "slots": rg,
+            "referenced_symbols": referenced,
+            "module_code": mod,
+        }
+        self._module_info_cache = info
+        return info
+
+    def _emit_module_top_level(self, module_info: Optional[Dict[str, Any]]) -> List[str]:
+        """把 seg1 模块代码中的顶层表达式渲染为顶层 Lisp 行。"""
+        if not module_info:
+            return []
+        clean = module_info.get("instructions") or []
+        if not clean:
+            return []
+        slots = module_info.get("slots") or []
+        gen = _ModuleLispGenerator(self.fas, slots)
+        func = FunctionDef("__module__", -1, [], [], 0, len(clean) - 1, clean)
+        spec: Dict[str, Any] = {
+            "func": func,
+            "index": 0,
+            "is_init": True,
+            "original_name": "",
+            "name": "",
+            "args": [],
+            "min_args": 0,
+            "has_rest": False,
+            "arg_originals": [],
+            "locals": [],
+            "local_originals": [],
+            "body_start": 0,
+            "body_symbols": [],
+            "body_strings": [],
+            "slot_names": {},
+            "local_used": set(),
+            "bound_symbol_map": {},
+            "bound_gvar_map": {},
+            "global_aliases": {},
+            "slot_expr_map": {},
+            "localized_globals": set(),
+        }
+        lines = gen._render_block(spec, clean, 0, len(clean), 0)
+        return [line for line in lines if line.strip()]
+
+    def _wrap_conditional_defuns(self, lines: List[str], specs: List[Dict[str, Any]]) -> List[str]:
         """把条件绑定的 c: 命令 defun 包裹进 if 守卫（seg1 模块代码检测）。"""
         info = self._detect_conditional_defun_bindings()
         if not info:
@@ -1622,7 +1828,9 @@ class LispGenerator:
             )
         return lines
 
-    def _filter_runnable_specs(self, specs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    def _filter_runnable_specs(
+        self, specs: List[Dict[str, Any]], extra_keep: Optional[Set[str]] = None
+    ) -> List[Dict[str, Any]]:
         command_names = {spec["name"] for spec in specs if spec["name"].lower().startswith("c:")}
         if not command_names:
             return specs
@@ -1637,10 +1845,14 @@ class LispGenerator:
                 if name:
                     name_to_spec[name.lower()] = spec
 
-        # 模块级 init 代码在加载时执行，其副作用必须保留；
+        # 模块级 init / 顶层表达式在加载时执行，其副作用必须保留；
         # 它们引用的函数也随可达性分析被保留。
         keep = set(command_names)
         keep.update(spec["name"] for spec in specs if spec["is_init"])
+        for ref in extra_keep or set():
+            ref_spec = name_to_spec.get(str(ref).lower())
+            if ref_spec:
+                keep.add(ref_spec["name"])
         changed = True
         while changed:
             changed = False
@@ -1980,7 +2192,9 @@ class LispGenerator:
                 # 消费，`(+ (if a 1 2) 3)`/`(list (if a a 0) (if b b 0))` stub
                 # 实测）。这类 if 是"值"而非语句，不能在此 flush_stack——
                 # 否则后续 if 的 flush 会把前一个 if 值当语句丢弃。
-                pre_if = self._detect_if(instructions, offset_to_idx, i, target_idx, end) if target_idx is not None else None
+                pre_if = (
+                    self._detect_if(instructions, offset_to_idx, i, target_idx, end) if target_idx is not None else None
+                )
                 is_value_if = False
                 if pre_if is not None and self._looks_structured_condition(cond):
                     te = pre_if["then_end"]
@@ -2870,7 +3084,21 @@ class LispGenerator:
             # 之外、build_mvar_tables 表装不下）时查询，避免与表内 mvar-1
             # 分支冲突。
             if idx + 1 in self._stub_module_id_slots():
-                return self._stub_module_id_slots()[idx + 1]
+                _mid_val = self._stub_module_id_slots()[idx + 1]
+                # 原子 STRING module_id（函数体字符串常量）：与 symbol_slots[idx]
+                # 一致时直接采用；不一致时：gvar_table[idx] 为 STRING（链接/多
+                # 函数布局，如 fork 出的 Goodbye 槽）取 gvar 槽，否则取
+                # module_id（11_top_level 混合文件 `(princ "Hello from lib!")`）。
+                if isinstance(_mid_val, tuple) and _mid_val and _mid_val[0] == "STRING":
+                    _mid_txt = self._extract_text(_mid_val)
+                    _sym_txt = None
+                    if 0 <= idx < len(self.symbol_slots):
+                        _sym_txt = self._extract_text(self.symbol_slots[idx])
+                    if _mid_txt != _sym_txt and 0 <= idx < len(self.gvar_table):
+                        _gv = self.gvar_table[idx]
+                        if isinstance(_gv, tuple) and _gv and _gv[0] == "STRING":
+                            return _gv
+                return _mid_val
             if 0 <= idx < len(self.symbol_slots):
                 return self.symbol_slots[idx]
             return None
@@ -3328,12 +3556,51 @@ class LispGenerator:
         return f'"{escaped}"'
 
 
+class _ModuleLispGenerator(LispGenerator):
+    """把模块 gvar 槽表（rg 索引直接寻址）适配到 LispGenerator 渲染器。"""
+
+    def __init__(self, fas: Fas4File, slots: List[Any]):
+        super().__init__(fas)
+        self._mod_slots = slots
+
+    def _mod_item(self, idx: int) -> Any:
+        if 0 <= idx < len(self._mod_slots):
+            return self._mod_slots[idx]
+        return None
+
+    def _gvar_item(self, idx: int) -> Any:  # noqa: F811 - intentional override
+        return self._mod_item(idx)
+
+    def _code_gvar_item(self, idx: int) -> Any:
+        return self._mod_item(idx)
+
+    def _gvar_symbol(self, idx: int) -> Optional[str]:
+        return self._extract_symbol_text(self._mod_item(idx))
+
+    def _gvar_symbol_gvar(self, idx: int) -> Optional[str]:
+        return self._extract_symbol_text(self._mod_item(idx))
+
+    def _literal_from_gvar(self, idx: int) -> str:
+        return self._render_literal(self._mod_item(idx))
+
+    def _value_from_gvar(self, idx: int, spec: Dict[str, Any]) -> str:
+        item = self._mod_item(idx)
+        sym = self._extract_symbol_text(item)
+        if sym:
+            if sym.upper() == "T":
+                return "T"
+            return self._normalize_symbol(sym, f"gvar_{idx}", allow_command_prefix=True)
+        return super()._value_from_gvar(idx, spec)
+
+
 class Fas4Decompiler:
     def decompile(self, filepath: str, output_path: Optional[str] = None) -> str:
         parser = Fas4Parser()
         fas = parser.parse(filepath)
         _stub = detect_layout(fas) == "compact"
-        disasm = Disassembler(short_subr=use_short_subr(fas.bytecode, fas.nsyms, fas.function_catalog, len(fas.symbol_slots)))
+        disasm = Disassembler(
+            short_subr=use_short_subr(fas.bytecode, fas.nsyms, fas.function_catalog, len(fas.symbol_slots))
+        )
         instructions = disasm.disassemble(
             fas.bytecode,
             fas.nsyms,

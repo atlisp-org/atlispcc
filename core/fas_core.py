@@ -35,6 +35,7 @@ def find_fas4_magic(data: bytes) -> tuple:
             return pos, magic
     return None, None
 
+
 # ─── 加解密 ────────────────────────────────────────────────────────────────────
 
 
@@ -237,26 +238,29 @@ def get_ansi_encoding() -> str:
 
         acp = ctypes.windll.kernel32.GetACP()  # type: ignore[attr-defined]
         if acp:
-            _ansi_encoding_cache = f'cp{acp}'
+            _ansi_encoding_cache = f"cp{acp}"
             return _ansi_encoding_cache
     except Exception:
         pass
-    if os.name == 'nt':
-        _ansi_encoding_cache = 'utf-8'
+    if os.name == "nt":
+        _ansi_encoding_cache = "utf-8"
         return _ansi_encoding_cache
     try:
         import subprocess
+
         r = subprocess.run(
-            ['reg', 'query', r'HKLM\SYSTEM\CurrentControlSet\Control\Nls\CodePage',
-             '/v', 'ACP'],
-            capture_output=True, text=True, timeout=5)
-        m = re.search(r'ACP\s+REG_SZ\s+(\d+)', r.stdout)
+            ["reg", "query", r"HKLM\SYSTEM\CurrentControlSet\Control\Nls\CodePage", "/v", "ACP"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        m = re.search(r"ACP\s+REG_SZ\s+(\d+)", r.stdout)
         if m:
-            _ansi_encoding_cache = f'cp{int(m.group(1))}'
+            _ansi_encoding_cache = f"cp{int(m.group(1))}"
             return _ansi_encoding_cache
     except Exception:
         pass
-    _ansi_encoding_cache = 'utf-8'
+    _ansi_encoding_cache = "utf-8"
     return _ansi_encoding_cache
 
 
@@ -472,20 +476,22 @@ def build_mvar_tables(res_data: bytes, nsyms: int) -> tuple:
         del stack[-count:]
         return values
 
-    # 模块代码起点：seg1 尾部。头 `14 01 01 01 00` 后代码引用 `32 00 33
-    # <len16> 00 00`，len16 即模块代码长度（紧凑 stub，FasWriter 编码）。
+    # 模块代码起点：seg1 尾部。头 `14 01 01 01 00` 后接代码引用：
+    #   `32 00 32 <len8>`（len <= 127）或 `32 00 33 <len32>`（大模块代码）
+    #   再接 `2a 39 01 00`，<len> 即模块代码字节数。
     # 只解析资源流数据区到模块代码起点为止——seg1 末尾模块代码的 SETQ_G/
     # PUSH_G 指令若被当资源流数据处理会覆盖 table0[0..]（atlisp_u 模块
     # GVARINIT 正确赋值后被覆盖成 NULL/'Not found...' → rg/fg 全表错位 →
     # `_patch_usubr_idx` 引用错槽 → CAD 加载报 "参数太少"/"函数错误"）。
     stop = len(res_data)
-    if len(res_data) >= 12 and res_data[:5] == b"\x14\x01\x01\x01\x00" and res_data[5] == 0x32:
-        try:
-            _mc_len = struct.unpack("<H", res_data[8:10])[0]
-            if 0 < _mc_len < len(res_data):
-                stop = len(res_data) - _mc_len
-        except Exception:
-            pass
+    if len(res_data) >= 13 and res_data[:5] == b"\x14\x01\x01\x01\x00" and res_data[5:8] == b"\x32\x00\x32":
+        _mc_len = struct.unpack("<b", res_data[8:9])[0]
+        if 0 <= _mc_len < len(res_data):
+            stop = len(res_data) - _mc_len
+    elif len(res_data) >= 16 and res_data[:5] == b"\x14\x01\x01\x01\x00" and res_data[5:8] == b"\x32\x00\x33":
+        _mc_len = struct.unpack("<i", res_data[8:12])[0]
+        if 0 <= _mc_len < len(res_data):
+            stop = len(res_data) - _mc_len
 
     pos = 0
     while pos < min(stop, len(res_data)):
@@ -770,10 +776,13 @@ def build_module_id_slots(res_data: bytes, nsyms: int) -> dict:
             table_idx = 0 if module_id is None else 1
             if table_idx == 1:
                 mslot = var_pos + st_init
-                # 仅结构化 module_id（非原子 SYMBOL/STRING）登记：
-                # 原子型是符号槽重复，纳入会破坏 symbol_slots 回退。
-                is_atomic = isinstance(module_id, tuple) and len(module_id) == 2 and module_id[0] in ("SYMBOL", "STRING")
-                if module_id is not None and not is_atomic:
+                # 登记所有 module_id（结构化 LIST/CONS/FUNC 及 STRING 常量）：
+                # 函数体字符串常量（多个函数/混合文件）常落在 module_id 槽，
+                # 例如 11_top_level 的 `(princ "Hello from lib!")` 操作数指向
+                # 该槽而非 symbol_slots[idx]。SYMBOL 仍保持不登记（符号槽重复，
+                # 纳入会破坏 symbol_slots 回退）。
+                is_symbol = isinstance(module_id, tuple) and len(module_id) == 2 and module_id[0] == "SYMBOL"
+                if module_id is not None and not is_symbol:
                     result[mslot] = module_id
             for idx in range(var_pos + st_init - 1, var_pos - 1, -1):
                 if not stack:

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "atlispcc"
-version = "0.2.1"
+version = "0.3.0"
 description = "Atlisp Compiler Collection: FAS4 bytecode compiler and decompiler toolchain for AutoLISP-compatible CAD platforms"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -26,11 +26,14 @@ dev = [
 atlispcc = "compiler.cli:main"
 
 [tool.setuptools.packages.find]
-include = ["compiler*", "asm*", "core*", "decompiler*", "tools*"]
+include = ["compiler*", "asm*", "core*", "decompiler*", "tools*", "engine*"]
 namespaces = false
 
 [tool.setuptools]
 py-modules = []
+
+[tool.setuptools.package-data]
+engine = ["atlisp.asd", "*.lsp", "src/*.lisp"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -1,0 +1,381 @@
+"""``atlispcc check`` / ``atlispcc verify``：统一的源码与产物检查门禁。
+
+支持：
+
+- ``.lsp``：语法验证（``tools.validate``）+ 编译 + 产物字节码验证；
+- ``.fas``：``compiler.fas_verify.verify_fas``（UNK 误解析 / 符号越界 /
+  指令流完整性 / seg1 gvar 可重建）；
+- ``.zelx``：先恢复为临时 ``.fas`` 再验证；
+- ``.vlx``：结构校验（LOAD 记录 / 对齐 / 重名）+ 逐个 FAS 成员验证。
+
+输出支持文本、``--json`` 与 ``--sarif``（SARIF 2.1.0），退出码 0 表示通过
+（``--strict`` 时 warning 也算失败），1 表示有问题，2 表示用法/IO 错误。
+"""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import tempfile
+from typing import Any, Dict, List, Optional, Tuple
+
+__all__ = ["check_file", "run_check"]
+
+
+def _split_issues(issues: List[str]) -> Tuple[List[str], List[str]]:
+    errors: List[str] = []
+    warnings: List[str] = []
+    for msg in issues:
+        if msg.startswith("WARN "):
+            warnings.append(msg[5:])
+        else:
+            errors.append(msg)
+    return errors, warnings
+
+
+def _check_lsp(path: str, encoding: str = "ansi") -> Dict[str, Any]:
+    from core.fas_core import decode_source_text, parse_fas4
+    from tools.validate import (
+        parse_tokens,
+        tokenize,
+        validate_ast,
+        validate_balance,
+        validate_command,
+        validate_danger,
+        validate_unused,
+    )
+
+    result: Dict[str, Any] = {
+        "path": path,
+        "kind": "lsp",
+        "ok": False,
+        "errors": [],
+        "warnings": [],
+        "info": {},
+    }
+    with open(path, "rb") as handle:
+        text = decode_source_text(handle.read())
+    tokens, token_errors = tokenize(text)
+    forms, parse_errors = parse_tokens(tokens)
+    errors = token_errors + validate_balance(tokens) + parse_errors + validate_ast(forms)
+    warnings = validate_danger(forms) + validate_unused(forms) + validate_command(forms)
+    result["errors"].extend(errors)
+    result["warnings"].extend(warnings)
+
+    if not errors:
+        from compiler.compile_cmd import cmd_compile
+        from compiler.fas_verify import verify_fas
+        from decompiler.fas4_decompiler import Fas4Parser
+
+        tmpdir = tempfile.mkdtemp(prefix="atlispcc_check_")
+        out = os.path.join(tmpdir, "check.fas")
+        stdout_buf, stderr_buf = io.StringIO(), io.StringIO()
+        try:
+            with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
+                cmd_compile(path, out, encoding=encoding, verify=False)
+            fas = Fas4Parser().parse(out)
+            ok, issues = verify_fas(
+                fas.bytecode,
+                fas.sec2_data,
+                fas.nsyms,
+                label=os.path.basename(path),
+            )
+            verr, vwarn = _split_issues(issues)
+            result["errors"].extend(verr)
+            result["warnings"].extend(vwarn)
+            result["info"] = {
+                "nsyms": fas.nsyms,
+                "seg0_bytes": len(fas.bytecode),
+                "seg1_bytes": len(fas.sec2_data),
+                "verify_ok": ok,
+            }
+        except SystemExit as exc:
+            log = (stderr_buf.getvalue() + stdout_buf.getvalue()).strip()
+            msg = log or f"compiler exited with code {exc.code}"
+            result["errors"].append(msg)
+        except Exception as exc:  # noqa: BLE001 - report as diagnostic, not crash
+            log = (stderr_buf.getvalue() + stdout_buf.getvalue()).strip()
+            msg = f"{type(exc).__name__}: {exc}"
+            if log:
+                msg += ": " + log
+            result["errors"].append(msg)
+        finally:
+            for name in os.listdir(tmpdir):
+                try:
+                    os.unlink(os.path.join(tmpdir, name))
+                except OSError:
+                    pass
+            try:
+                os.rmdir(tmpdir)
+            except OSError:
+                pass
+
+    result["ok"] = not result["errors"]
+    return result
+
+
+def _check_fas_file(path: str, label: Optional[str] = None) -> Dict[str, Any]:
+    from compiler.fas_verify import verify_fas
+    from decompiler.fas4_decompiler import Fas4Parser
+
+    name = label or os.path.basename(path)
+    result: Dict[str, Any] = {
+        "path": path,
+        "kind": "fas",
+        "ok": False,
+        "errors": [],
+        "warnings": [],
+        "info": {},
+    }
+    try:
+        fas = Fas4Parser().parse(path)
+    except Exception as exc:  # noqa: BLE001 - malformed input is a check failure
+        result["errors"].append(f"{name}: {type(exc).__name__}: {exc}")
+        return result
+    ok, issues = verify_fas(fas.bytecode, fas.sec2_data, fas.nsyms, label=name)
+    err, warn = _split_issues(issues)
+    result["errors"].extend(err)
+    result["warnings"].extend(warn)
+    result["info"] = {
+        "nsyms": fas.nsyms,
+        "seg0_bytes": len(fas.bytecode),
+        "seg1_bytes": len(fas.sec2_data),
+        "trailer": fas.crunch_date,
+    }
+    result["ok"] = ok and not result["errors"]
+    return result
+
+
+def _check_zelx(path: str) -> Dict[str, Any]:
+    from tools.zelx_to_fas import zelx_to_fas
+
+    tmpdir = tempfile.mkdtemp(prefix="atlispcc_check_zelx_")
+    fas = os.path.join(tmpdir, os.path.splitext(os.path.basename(path))[0] + ".fas")
+    try:
+        zelx_to_fas(path, fas)
+        res = _check_fas_file(fas, label=os.path.basename(path))
+        res["path"] = path
+        res["kind"] = "zelx"
+        return res
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "path": path,
+            "kind": "zelx",
+            "ok": False,
+            "errors": [f"{os.path.basename(path)}: {type(exc).__name__}: {exc}"],
+            "warnings": [],
+            "info": {},
+        }
+    finally:
+        if os.path.exists(fas):
+            os.unlink(fas)
+        try:
+            os.rmdir(tmpdir)
+        except OSError:
+            pass
+
+
+def _check_vlx(path: str, encoding: str = "ansi") -> Dict[str, Any]:
+    from compiler.vlx_builder import (
+        TAG_FAS4,
+        decode_text,
+        read_vlx,
+        verify_vlx,
+    )
+
+    result: Dict[str, Any] = {
+        "path": path,
+        "kind": "vlx",
+        "ok": False,
+        "errors": [],
+        "warnings": [],
+        "info": {},
+    }
+    try:
+        archive = read_vlx(path)
+    except Exception as exc:  # noqa: BLE001
+        result["errors"].append(f"{os.path.basename(path)}: {type(exc).__name__}: {exc}")
+        return result
+    result["errors"].extend(verify_vlx(archive))
+    members = []
+    tmpdir = tempfile.mkdtemp(prefix="atlispcc_check_vlx_")
+    try:
+        for index, rec in enumerate(archive.members()):
+            name = rec.display_name(encoding)
+            m_info: Dict[str, Any] = {
+                "name": name,
+                "tag": rec.tag,
+                "size": len(rec.payload),
+            }
+            if rec.tag == TAG_FAS4:
+                member_path = os.path.join(tmpdir, f"member_{index}.fas")
+                with open(member_path, "wb") as handle:
+                    handle.write(rec.payload)
+                sub = _check_fas_file(member_path, label=f"{os.path.basename(path)}/{name}")
+                m_info["ok"] = sub["ok"]
+                m_info["errors"] = sub["errors"]
+                m_info["warnings"] = sub["warnings"]
+                for msg in sub["errors"]:
+                    result["errors"].append(msg)
+                for msg in sub["warnings"]:
+                    result["warnings"].append(msg)
+            members.append(m_info)
+        result["info"] = {
+            "member_count": len(members),
+            "load_spec": decode_text(archive.load_spec(), encoding),
+            "members": members,
+        }
+    finally:
+        for name in os.listdir(tmpdir):
+            try:
+                os.unlink(os.path.join(tmpdir, name))
+            except OSError:
+                pass
+        try:
+            os.rmdir(tmpdir)
+        except OSError:
+            pass
+    result["ok"] = not result["errors"]
+    return result
+
+
+def check_file(path: str, encoding: str = "ansi") -> Dict[str, Any]:
+    """检查单个文件并返回结构化结果（不抛异常；IO 问题记录在 errors）。"""
+    low = path.lower()
+    if not os.path.isfile(path):
+        return {
+            "path": path,
+            "kind": "unknown",
+            "ok": False,
+            "errors": [f"file not found: {path}"],
+            "warnings": [],
+            "info": {},
+        }
+    if low.endswith(".lsp"):
+        return _check_lsp(path, encoding=encoding)
+    if low.endswith(".fas"):
+        return _check_fas_file(path)
+    if low.endswith(".zelx"):
+        return _check_zelx(path)
+    if low.endswith(".vlx"):
+        return _check_vlx(path, encoding=encoding)
+    return {
+        "path": path,
+        "kind": "unknown",
+        "ok": False,
+        "errors": [f"unsupported file type: {path} (expected .lsp/.fas/.zelx/.vlx)"],
+        "warnings": [],
+        "info": {},
+    }
+
+
+def _sarif(results: List[Dict[str, Any]]) -> Dict[str, Any]:
+    from compiler.cli import _package_version
+
+    rules = [
+        {
+            "id": "atlispcc.error",
+            "name": "CheckError",
+            "shortDescription": {"text": "Fatal verification or validation issue"},
+            "defaultConfiguration": {"level": "error"},
+        },
+        {
+            "id": "atlispcc.warning",
+            "name": "CheckWarning",
+            "shortDescription": {"text": "Non-fatal verification or validation warning"},
+            "defaultConfiguration": {"level": "warning"},
+        },
+    ]
+    sarif_results: List[Dict[str, Any]] = []
+    for res in results:
+        for level, key in (("error", "errors"), ("warning", "warnings")):
+            for msg in res.get(key, []):
+                sarif_results.append(
+                    {
+                        "ruleId": f"atlispcc.{level}",
+                        "level": level,
+                        "message": {"text": str(msg)},
+                        "locations": [
+                            {
+                                "physicalLocation": {
+                                    "artifactLocation": {"uri": os.path.abspath(res["path"]).replace(os.sep, "/")}
+                                }
+                            }
+                        ],
+                    }
+                )
+    return {
+        "version": "2.1.0",
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "runs": [
+            {
+                "tool": {
+                    "driver": {
+                        "name": "atlispcc",
+                        "version": _package_version(),
+                        "informationUri": "https://atlisp.cn",
+                        "rules": rules,
+                    }
+                },
+                "results": sarif_results,
+            }
+        ],
+    }
+
+
+def run_check(
+    paths: List[str],
+    json_out: bool = False,
+    sarif: bool = False,
+    strict: bool = False,
+    report_path: str = "",
+    encoding: str = "ansi",
+) -> int:
+    """CLI 入口：检查所有输入，输出报告并返回退出码。"""
+    results = [check_file(path, encoding=encoding) for path in paths]
+    n_errors = sum(len(r["errors"]) for r in results)
+    n_warnings = sum(len(r["warnings"]) for r in results)
+    ok = all(r["ok"] for r in results) and not (strict and n_warnings)
+    n_files_ok = sum(1 for r in results if r["ok"])
+    summary: Dict[str, int] = {
+        "files": len(results),
+        "ok": n_files_ok,
+        "failed": len(results) - n_files_ok,
+        "errors": n_errors,
+        "warnings": n_warnings,
+    }
+    report = {
+        "tool": "atlispcc",
+        "command": "check",
+        "ok": ok,
+        "summary": summary,
+        "files": results,
+    }
+
+    if sarif:
+        output_text = json.dumps(_sarif(results), indent=2, ensure_ascii=False)
+    elif json_out:
+        output_text = json.dumps(report, indent=2, ensure_ascii=False)
+    else:
+        output_text = ""
+        for res in results:
+            status = "OK" if res["ok"] else "FAIL"
+            extra = ""
+            info = res.get("info") or {}
+            if res["kind"] in ("fas", "lsp") and "nsyms" in info:
+                extra = f" (nsyms={info['nsyms']}, seg0={info.get('seg0_bytes', 0)})"
+            print(f"[{status}] {res['path']} [{res['kind']}]{extra}")
+            for msg in res["errors"]:
+                print(f"  error: {msg}")
+            for msg in res["warnings"]:
+                print(f"  warning: {msg}")
+        print(f"Summary: {summary['ok']}/{summary['files']} files OK, " f"{n_errors} error(s), {n_warnings} warning(s)")
+
+    if output_text:
+        print(output_text)
+    if report_path:
+        with open(report_path, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(report, indent=2, ensure_ascii=False))
+    return 0 if ok else 1

@@ -51,6 +51,10 @@ atlispcc decompile <input.fas> [output.lsp]                      # 反编译 FAS
 atlispcc disasm <input.fas> [output.lasm]                        # 反汇编 FAS → 字节码指令列表
  atlispcc asm <input.lasm> [output.fas]                           # 汇编 .lasm → FAS
  atlispcc validate <input.lsp>                                     # 验证
+ atlispcc check|verify <paths...> [--json] [--sarif] [--strict]    # 源码/产物统一检查门禁
+ atlispcc run <file.lsp...> [--eval EXPR] [--print]                # 无 CAD 执行（engine/ SBCL）
+ atlispcc test <files|dirs...> [--json] [--stop-on-error]          # 无 CAD 测试（assert*）
+ atlispcc bundle <pkg|pkg.lsp|file.lsp> [-o OUT] [--format vlx|fas|both]  # 依赖解析 + 自包含打包
  atlispcc link [-o OUTPUT] <input.fas> <input.fas> [...] [--merge-top-level]  # 链接 FAS
  atlispcc merge <a.lsp> <b.lsp> [...] -o merged.fas               # 源码级合并（保留顶层表达式）
  atlispcc build-vlx <input...> -o output.vlx [--export ...]      # 构建 VRTLIB-1 VLX
@@ -194,25 +198,87 @@ python -m tools.validate output.lsp
 
 ### roundtrip — 往返冒烟测试
 
-对单个 `.lsp` 一键自检：`compile → decompile → validate → compare`。
+对单个 `.lsp` 一键自检：`compile → decompile → validate → recompile → compare`。
 
 ```sh
-# 默认 O0
+# 默认 O0（默认 CLI 管线，含 seg1 模块代码/顶层表达式）
 atlispcc roundtrip app.lsp
 # 指定优化级别
 atlispcc roundtrip app.lsp -O2
 # 保留中间 .fas 与反编译 .lsp（打印路径）
 atlispcc roundtrip app.lsp -O2 --keep
+# 使用旧的裸内存管线（顶层表达式留在 seg0）
+atlispcc roundtrip app.lsp --pipeline bare
 ```
 
-- **管线**：有意使用「裸内存管线」（与测试套件 `compile_and_decompile` 同款）——顶层
-  表达式（defun 外的 `setq`/`princ`）保留在 seg0 字节码，反编译可还原字符串；CLI
-  compile 管线把它们编进 seg1 模块代码，顶层 `princ` 反编译会退化为 `nil`。
-- 输出报告 defuns/strings 原始与反编译数量及缺失/多余项，字符串逐条列出。
-- 退出码：0=PASS，1=FAIL（比对差异、校验失败或编译/反编译异常均归 1）。
+- **管线**：默认 `cli`（与 `atlispcc compile` 一致）——顶层表达式进入 seg1 模块代码，
+  反编译器会还原顶层 `setq`/`set`/`princ`/`if`/`while` 等；`--pipeline bare` 保留旧的
+  裸内存管线（顶层表达式留在 seg0）。
+- 输出报告 defuns/strings 原始与反编译数量及缺失/多余项；同时检查反编译产物
+  是否能通过 `validate` 并再次 `compile`（`decompiled → compile: OK/FAIL`）。
+- 退出码：0=PASS，1=FAIL（比对差异、校验失败、再编译失败或编译/反编译异常均归 1）。
 - 注意 `-O3` 的 `RemoveDeadFuncs` 会删除未被引用且非命令的函数，这类函数
   反编译后自然消失（属于有意的死代码消除，非 bug）。追求逐函数完整还原时
   用 `-O0`/`-O2`。
+
+### check / verify — 源码与产物安全检查门禁
+
+```sh
+atlispcc check app.lsp app.fas app.vlx --json
+atlispcc verify out.vlx --sarif --report check.json
+atlispcc check app.lsp --strict       # warning 也算失败
+```
+
+- `.lsp`：`tools.validate` 语法/危险函数/危险命令/未使用局部变量检查 + 编译 +
+  产物字节码验证；
+- `.fas`：`verify_fas`（UNK 误解析、符号越界、局部变量、指令流完整性、seg1 gvar 可重建）；
+- `.zelx`：恢复为临时 `.fas` 后验证；`.vlx`：结构校验 + 逐个 FAS 成员验证；
+- 输出文本 / JSON / SARIF 2.1.0（CI 代码扫描）；警告可通过 `--strict` 升级为失败。
+- 注意：加载未经校验的坏 FAS 可能导致 CAD 访问冲突（0xC0000005），建议加载前先过 `check`。
+
+### run / test — 无 CAD 执行与测试（engine/）
+
+基于仓库 `engine/` 的 SBCL AutoLISP 运行时，无需启动 CAD（需要本机有 `sbcl`，
+可用 `ATLISP_SBCL` / `ATLISP_ENGINE` 指定）。
+
+```sh
+# 执行 .lsp（可追加 --eval 表达式并打印结果）
+atlispcc run calc.lsp --eval "(double 21)"
+atlispcc run calc.lsp --print          # 打印最后一个文件返回值
+
+# 运行测试文件/目录（每个文件独立 engine 进程，断言失败则退出码 1）
+atlispcc test tests/lsp-tests/ --json --report test-report.json
+```
+
+测试文件可直接使用引擎内建断言：
+
+```lisp
+(assert T)
+(assert-equal 5 (add 2 3) "add should return 5")
+(assert-nil nil)
+```
+
+### bundle — 依赖解析 + 自包含打包
+
+把 `pkg.lsp` 包及其 `:REQUIRED` / `:DEPENDS-ON` 依赖包、源码中的
+`(require 'ns:*)` 函数库命名空间、以及资源文件（`.dcl`/`.txt` 等）打包为
+单个自包含 `.fas` 或 VRTLIB-1 `.vlx`：
+
+```sh
+atlispcc bundle packages/at-text -o dist/at-text.vlx
+atlispcc bundle packages/at-text --format fas -o dist/at-text.fas
+atlispcc bundle packages/at-text --format both -o dist/at-text
+atlispcc bundle myapp.lsp --lib-root ../lib/src -o myapp.vlx
+```
+
+- 依赖包搜索顺序：`--search-path DIR`、当前目录 `packages/`、`../packages/`、
+  包目录的兄弟目录；循环依赖/缺失依赖报错；
+- 函数库：自动探测 `--lib-root` 或 `../lib/src`；按 `(require 'ns:*)` /
+  `(require '(ns:* ...))` 递归收集 `src/<ns>/*.lsp` 与具体函数文件；已解析的
+  `(require ...)` 调用会被中和为 `(progn nil)`（不依赖内核 `require`）；
+- 输出：默认 `.vlx`（可用 `--format vlx|fas|both` 或 `-o` 扩展名决定），资源文件
+  一并写入 VLX；`--dry-run` 只解析不编译，`--report`/`--json` 输出结构化报告
+  （包/编译顺序、库命名空间、源码/资源清单、错误/警告）。
 
 ### info — 快速概览
 
@@ -553,7 +619,8 @@ atlispcc validate output.lsp
 
 ## 限制
 
-- 外部依赖（其他 `.fas`、`.vlx`、`.arx`、`.dcl`、`.odcl`、`.lsp`）不会自动打包
+- `bundle` 可自动打包 `pkg.lsp` 依赖包、`(require 'ns:*)` 函数库与资源文件，但
+  不解析 `.arx`/`.odcl` 等非 Lisp 外部二进制依赖
 - 部分行为从字节码推断，非原始源码恢复
 - 输出可能需要手动清理
 

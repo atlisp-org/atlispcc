@@ -3,10 +3,29 @@
 本文件记录 atlispcc 的版本变更。格式参考 [Keep a Changelog](https://keepachangelog.com/)，
 版本号遵循 [SemVer](https://semver.org/)。
 
-## [Unreleased]
+## [0.3.0] — 2026-12-18
 
 ### Added
 
+- `atlispcc check` / `atlispcc verify`：统一的源码与产物安全检查门禁。
+  支持 `.lsp`（validate + 编译 + 字节码验证）、`.fas`（`verify_fas`）、
+  `.zelx`（恢复 FAS 后验证）、`.vlx`（结构校验 + 逐 FAS 成员验证），
+  输出文本 / JSON / SARIF 2.1.0，`--strict` 将 warning 视为失败，`--report` 写报告。
+- `atlispcc bundle`：包级依赖解析与自包含打包。递归解析 `pkg.lsp` 的
+  `:REQUIRED` / `:DEPENDS-ON` 依赖包（`--search-path`）、`(require 'ns:*)`
+  函数库命名空间（`--lib-root`，默认自动探测 `../lib/src`）、已解析的
+  `(require ...)` 中和为 `(progn nil)`，合并源码编译为 `.fas` 或打包为
+  VRTLIB-1 `.vlx`（资源文件一并入包），支持 `--format vlx|fas|both`、
+  `--dry-run`、`--keep-source`、`--json`/`--report`。
+- `atlispcc run` / `atlispcc test`：基于 `engine/`（SBCL）的无 CAD 执行与测试。
+  `run` 支持多文件、`--eval EXPR`、`--print`；`test` 逐文件独立执行并支持
+  `--json`/`--stop-on-error`/`--timeout`。引擎新增内建
+  `error` / `assert` / `assert-true` / `assert-nil` / `assert-equal`。
+- **反编译保留顶层表达式**：从 seg1 模块代码还原顶层 `setq`/`set`/`princ`/
+  `if`/`while`/`progn` 等表达式（含常量引用 `'(a b c)`、函数注册跳过、
+  顶层引用函数保留），`decompile → compile` 语义闭环；`roundtrip` 默认
+  改走 CLI 管线并验证反编译产物可再次编译（`--pipeline bare` 保留旧管线）。
+- `parse_pkg_manifest` 增加 `required` 字段（合并 `:REQUIRED` / `:DEPENDS-ON`）。
 - `atlispcc link --merge-top-level`：合并 `.fas` 的**顶层表达式**（seg1 模块代码）：
   切分 INI_DONE 之后的模块代码、剥离注册组、按合并后的模块 gvar 表重映射槽位，
   再在函数注册之后回插顶层语句。支持线性顶层语句（`setq`/`princ`/普通调用）；
@@ -17,9 +36,19 @@
   `.lsp`、`-O`、`--encoding`、`--report`、`--date/--salt`。`.fas` 输入默认拒收（反编译
   不保留顶层表达式），确需合并函数体时显式加 `--allow-lossy-fas`。
 
+### Fixed
+
+- 反编译紧凑 stub 字符串常量：函数表 GVARINIT 的原子 `STRING` module_id 槽
+  纳入 `build_module_id_slots`（带布局冲突回退），修复混合文件中成对/多个字符串
+  常量（如 `11_top_level.lsp` 的 `"Hello from lib!"`）误解析为其它字符串的问题。
+- `core.fas_core.build_mvar_tables` 模块代码起点识别：支持 1 字节长度
+  （`32 00 32 <len8>`）与 32 位长度（`32 00 33 <len32>`）两种代码引用编码，
+  避免小模块代码被当资源流解析污染 GVARINIT 表。
+
 ### Documentation
 
 - Added `README.en.md` (English) and a language switcher in both READMEs.
+- `README.md` 补充 `check`/`verify`、`run`/`test`、`bundle` 与反编译顶层表达式说明。
 
 ## [0.2.1] — 2026-11-01
 

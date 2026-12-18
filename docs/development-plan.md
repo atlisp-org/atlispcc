@@ -794,3 +794,134 @@ atlispcc 编译产物与 engine 求值结果互相对照，验证编译器语义
 | P0 | 测试基线收敛为 `0 failed`，缺失 fixture 明确 skip | 不恢复已删除 fixture |
 | P1 | 恢复可验证的功能语义测试：decompile/disasm/asm/info/analyze 对合成 `.lsp`/`.fas` 的语义断言 | 优先自包含 fixture，不依赖 CAD 真机 |
 | P2 | ZELX/复杂 CAD 格式扩展：复杂 ZELX 压缩、i18n/ActiveX/command/module-code 真机回归 | 需要 ZWCAD/AutoCAD 环境与 golden fixture |
+
+---
+
+## 19. 下一阶段开发计划（2026-12-18，v0.2.1+ → v0.3.0）
+
+> 基线：`main@c636161`（v0.2.1 + Unreleased：`merge`、`link --merge-top-level`、
+> `README.en.md`、65 项 mypy 修复）。本阶段目标：**把真实源码覆盖从
+> kernel/lib 扩展到 packages，补齐反编译顶层表达式与验证门禁，收敛 lib 剩余
+> 26 个 DIFF，最终发布 v0.3.0**。
+
+### 19.1 当前基线（2026-12-18 实测）
+
+| 指标 | 现状 |
+|------|------|
+| pytest | **403 passed / 72 skipped / 0 failed**（约 28s） |
+| 72 skipped | 全部为 CAD golden / ZELX sample 缺失（golden 不入库；本地 `tests/cad/lib_golden`、`tests/cad/kernel_golden` 为空目录），fixture 到位后自动恢复执行 |
+| kernel byte-identity | 67/67 逐字节一致 |
+| @lisp_u byte-identity | 100%（seg0+seg1+nsyms） |
+| lib byte-identity | 836/862（97.0%）；剩余 26 个为语义等价的次序/栈规则 DIFF |
+| compile_src | 16/16 |
+| **packages** | **87 个 `pkg.lsp` / 645 个 `.lsp` 尚未全量编译扫描与 golden 对拍**（Makefile `validate-pkg`/`test-pkg` 目标已有，但无 baseline 报告） |
+| CI | `.github/workflows/test.yml` 仅 `mypy` + `pytest`；未含 `black --check` 与 `run_tests.sh`（py_compile + 往返 + 状态摘要） |
+| 反编译 | 只还原函数体；**seg1 模块代码中的顶层表达式不还原**（`merge` 因此拒收 `.fas`） |
+| 外部依赖 | CAD golden 重生成需 AutoCAD 24.1s + MCP；ZELX 复杂压缩需 ZWCAD；多平台矩阵需 ZWCAD/GStarCAD/BricsCAD |
+
+### 19.2 阶段与任务
+
+#### P0 — 验证基建与门禁（不依赖 CAD，优先）
+
+| 编号 | 任务 | 交付/验收 |
+|------|------|-----------|
+| P0-1 | **fixture 可观测性**：新增 `scripts/golden_status.py`（汇总各测试 skip 原因与 fixture 路径是否存在，支持 `--json`），在 `scripts/run_tests.sh` 末尾输出状态；补 `docs/cad-testing.md`「golden 重生成 runbook」（`make cad-lib/cad-kernel/cad-pkg` + 远程路径约定） | CI/本地都能一眼看出缺失 fixture 清单；不存在静默 skip |
+| P0-2 | **CI 加固**：`.github/workflows/test.yml` 增加 `black --check .` 与 `scripts/run_tests.sh -q --no-roundtrip`（无 golden 时返回 0 并给出跳过计数）；固定 Python 3.10-3.13 矩阵 | 4 个版本 CI 全绿；lint/format/测试/往返门禁一次性覆盖 |
+| P0-3 | **packages 编译基线扫描**：优化 `scripts/quick_validate.py`（进程内编译或并行，新增 `--json`/`--report`），对 `../packages` 645 个 `.lsp` 产出编译兼容性报告并归档到 `reports/`；修复编译崩溃/报错 | 645/645 编译通过（或每条例外有明确原因与追踪项） |
+| P0-4 | **`atlispcc verify` 子命令**：把 `compiler/fas_verify.py` 暴露为 CLI（支持 `.fas`/`.zelx`/`.vlx` 成员），输出致命错误/警告/退出码，支持 `--json`；作为「未经校验的 FAS 不加载进主 CAD 会话」的安全门禁（见 §3.7） | 正反用例测试（ok / 越界 / UNK / warning）；`README` 与 `--help` 更新 |
+
+#### P1 — 编译器 / 反编译器收敛
+
+| 编号 | 任务 | 交付/验收 |
+|------|------|-----------|
+| P1-1 | **lib 剩余 26 个 DIFF 清零**（需重生成 golden + 独立 CAD 实例探针） | 见下方分组；目标 862/862 逐字节一致，或每条剩余 DIFF 有 CAD 真机取证并明确归类为不可消除差异 |
+| P1-2 | **packages 全量 golden 对拍**：在 CAD 机生成 `tests/cad/packages_golden/`，`make ours-pkg compare-pkg` 得 baseline，按模块/根因聚类，优先修复高频新构造（顶层初始化、命令模块、DCL/菜单交互、package 系统） | 产出覆盖率与 DIFF 聚类报告；新增定向回归；目标 ≥95% 后收敛至 100% |
+| P1-3 | **反编译保留顶层表达式**：从 seg1 模块代码还原顶层 `setq`/`set`/`princ`/调用与命令注册，控制流（`if`/`while`/`let`）无法还原时显式降级/报错；使 `decompile` 产物可再编译、`roundtrip` 支持顶层，并评估 `merge` 接受 `.fas` 的条件 | i18n/t-series/atlisp_u 顶层表达式还原；compile→decompile→compile 在合成语料上顶层语义等价；引擎（engine/）交叉求值通过 |
+| P1-4 | **合成语料语义回归套件**（承接 §18.4 P1）：覆盖全部 AST 节点/控制流/字符串/常量的 `.lsp` 语料，断言 compile→decompile→validate→再编译 语义稳定，以及 disasm/asm/info/analyze 的语义断言；不依赖 CAD golden | 0 skip 的离线语义测试集；新增语法节点时同步补语料 |
+| P1-5 | **`link --merge-top-level` 扩展**：从仅线性顶层语句扩展到 `if`/`while`/`let`/`foreach` 与命令注册段；复用 `compiler/module_code.py` / `_gvar_map.py` 的槽位重映射 | 混合文件（含控制流/命令）链接后顶层表达式语义正确；现有线性用例与 `test_merge.py` 不回归 |
+
+**P1-1 lib 26 个 DIFF 分组（按根因方向，实施时逐个用 CAD 探针确认）**
+
+| 组 | 涉及文件（示例） | 方向 |
+|----|------------------|------|
+| A 函数对象/defun-q/模块注册槽（reg=Y，7） | make-circle、dcl-subdialog、utils-index、dcl-cell；getbox（少 2 DUP）；ini/get、m/linear-interpolation（defun-q 空壳头） | 模块代码 funcobj 槽、DUP 栈平衡、defun-q 头 |
+| B kwote/`-lambda-`/`_al-bind-alist` 装配序 | matrix、ui:dyndraw、sort-with-dxf、rfc1123、refgeom；m/sort-by-curve、string:sort-by-number、convexhull | kwote 块与 `-lambda-` 发射/资源序、`_al-bind-alist` 尾组位 |
+| C ActiveX/嵌套命令/字符串 | std/addmenu（vla-* 实参序）、cmd-reactor（嵌套 `C:` 命令 `vl-ACAD-defun`）、getkword1（前缀串序）、asilisp（T 槽） | ActiveX 大小写与实参序、嵌套命令注册、字符串/T 槽序 |
+| D defun-q/局部变量/vlax 大小写 | parse-ini、number2chinese（defun-q `/ locals`）、read-stream、interst（vlax 大小写） | defun-q locals、`vlax-*` 大小写保留规则 |
+
+实施约束：每个规则改动后必须重跑 kernel 67/67、atlisp_u、compile_src 16、lib 862，
+防止 byte-identity 回退；CAD 试验只在独立实例进行（§3.7）。
+
+#### P2 — 格式/平台扩展与发布
+
+| 编号 | 任务 | 约束/验收 |
+|------|------|-----------|
+| P2-1 | ZELX 复杂文件压缩（D1）：离线先补 `tools/zelx_diff.py` 分析与解码表准备；有 ZWCAD 环境后复刻压缩重编码 | 阻塞：需 ZWCAD 真机；验收为复杂 `.zelx` 逐字节一致 + ZWCAD 加载通过 |
+| P2-2 | 多 CAD 平台矩阵：ZWCAD/GStarCAD/BricsCAD 编译产物与加载行为 | 阻塞：需平台真机；先建立验证脚本与差异登记表 |
+| P2-3 | `engine/` 扩展：异常语义（`*error*`/`vl-catch-all-*`）、VLISP 层内建（`vl-string-*`、`wcmatch` 等）、用 engine 对 packages/lib 语义抽检 | 冒烟 + 对拍用例增长，无回归 |
+| P2-4 | **v0.3.0 发布**：汇总 P0/P1 成果更新 `CHANGELOG.md`（含 Unreleased 条目与新增项）、版本号、README 中英文、`twine check`、PyPI 发布 | `make check` + 4 版本 CI + 文档一致；发布后 `pip install atlispcc==0.3.0` 验证 |
+
+### 19.3 建议顺序与里程碑
+
+1. **M1（P0，1 周内）**：P0-1/P0-2/P0-4 先落地，P0-3 给出 packages baseline。
+2. **M2（P1-4 + P1-1）**：合成语义回归套件先行防回退；重生成 lib golden，按 A→B→C→D 组清零 26 DIFF。
+3. **M3（P1-2 + P1-3）**：packages golden 对拍与 DIFF 收敛；反编译顶层表达式落地并接入 `roundtrip`/`merge`。
+4. **M4（P1-5 + P2 + 发布）**：merge 控制流扩展、engine/ZELX/平台按环境排期，最终 v0.3.0。
+
+### 19.4 风险与应对
+
+| 风险 | 应对 |
+|------|------|
+| CAD golden 不在仓库，本地 72 skips 掩盖回归 | P0-1 状态脚本 + CI 报告；golden 由 CAD 机/远程路径按 runbook 重生成，不提交大文件 |
+| 坏 FAS 导致 CAD 访问冲突/需重启 | 所有产物先过 `verify` 门禁；试错只用独立 CAD 实例并记录环境快照 |
+| 剩余 26 DIFF 属逐条微规则，易引入回退 | 每条规则独立最小探针 + 定向回归；每步全量重跑 kernel/atlisp_u/compile_src/lib |
+| ZWCAD/多平台环境缺失 | P2 项独立排期，不阻塞 P0/P1 与 v0.3.0 离线能力发布 |
+| packages 体量大（645 文件），新构造多 | 先编译扫描得 baseline，再按 DIFF 聚类按频次修根因，避免逐文件打补丁 |
+
+---
+
+## 20. 备选需求记录：冒号前缀符号自解析（待定，暂不实现）
+
+> 记录日期：2026-12-18。状态：**仅记录方案与结论，暂不改动代码**；
+> 待后续有明确需求再排期决策。
+
+### 20.1 问题
+
+希望在 AutoLISP 中把 `:xxx` 形式的符号当作自求值的关键字使用
+（如 `(eq wtype :dialog)`、`(assoc :key alist)`），不必处处写 `':key`。
+
+### 20.2 结论
+
+- **原生不可行**：AutoLISP 没有关键字类型、reader macro 或求值前钩子；
+  `:foo` 只是普通符号名，处于求值位置且未绑定时得到 `nil`，函数位置仍需函数定义。
+  `:vlax-true`/`:vlax-false` 等是 VLISP 预绑定常量，不是语言语法。
+- **运行时等效可行**：`(set ':foo ':foo)` 把符号绑定到自身后，`:foo` 求值即返回
+  符号 `:foo`。`@lisp` 内核已有雏形：`base-function.lsp` 的
+  `@::handle-keywords` 对显式传入的表单做自绑定，`cl::read-from-string` /
+  `@::eval` 调用它；`lifecycle.lsp` 声明了包关键字列表。
+- **现有缺口**：未显式传入的裸 `:keyword`（尤其是编译后函数体/模块代码中的）
+  仍求值为 `nil`，因此内核文档要求写 `':a`，packages 中也有改用字符串键的规避。
+
+### 20.3 备选方案（未实施）
+
+| 方案 | 做法 | 优点 | 约束/风险 |
+|------|------|------|-----------|
+| A 内核预绑定 | 内核最早加载阶段遍历完整关键字表，`(if (not (boundp kw)) (set kw kw))` 自绑定；扩展 `@::handle-keywords` 作兜底 | 实现简单、不改变编译字节码 | 仅覆盖加载内核后的环境；`boundp` 保护避免覆盖 `:vlax-true`/`:vlax-false`、`:use`/`:export` 函数别名、包名符号等已有绑定；新关键字需加入清单或扫描源码收集 |
+| B 编译期改写 | `atlispcc` 把值位置裸 `:foo` 改写为引用常量 `':foo`（可加 `--colon-keywords` 选项） | 真正自求值，独立 FAS 也可用 | 与 CAD 原生编译字节码不一致（破坏 byte-identity），应默认关闭；需排除已有绑定语义的符号，反编译/符号收集同步适配；函数调用位置 `(:use :cl)` 不适用（`defpackage` 已有专门处理） |
+| C 读取/求值后扫描 | 类似 `@::handle-keywords` 递归处理 `read-from-string`/`eval` 结果，或遍历 `atoms-family` | 对动态 eval 生效 | `atoms-family` 只含当时已 interned 符号，无法覆盖之后读入的符号；覆盖不到直接编译的代码 |
+
+### 20.4 已知注意事项
+
+- AutoLISP 符号名大小写不敏感：`:Foo` 与 `:foo` 是同一符号。
+- 自绑定只解决变量求值位置；函数调用位置 `(:foo ...)` 仍需函数定义或别名。
+- 不能无条件覆盖已有绑定（`:vlax-true`、`:vlax-false`、`:use`、`:export`、`:@` 等）。
+- 如指 `pkg:name`/`pkg::name` 的包前缀自动解析：AutoLISP reader 同样没有包系统；
+  `@lisp` 的 `@::foo`/`@:foo` 是命名约定 + 编译器/内核特殊处理，不是 reader 解析。
+
+### 20.5 待决策时的落点
+
+- 方案 A：`../kernel/src/base-function.lsp`、`../kernel/src/init/compat.lsp`、
+  `../kernel/src/sub-system/package/lifecycle.lsp`（关键字清单）及内核测试。
+- 方案 B：`compiler/{parser,codegen,cad_symbols,resource_builder}.py` +
+  `decompiler/fas4_decompiler.py` 适配 + 选项文档与回归测试；
+  默认关闭，确保现有 byte-identity 测试不回归。

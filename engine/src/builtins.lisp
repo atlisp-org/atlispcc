@@ -279,6 +279,48 @@
 
 (defsubr "eval" (args) (al-eval-form (first args)))
 
+;;; ── 断言 / 错误（headless 测试 `atlispcc test` / `run` 用）──────────────────
+
+(defun al-assert-message (args index default)
+  (let ((m (and (> (length args) index) (nth index args))))
+    (if m (format nil "~a" m) default)))
+
+(defun al-test-equal (a b)
+  (cond
+    ((and (numberp a) (numberp b)) (al-eq-num a b))
+    ((and (al-cons-p a) (al-cons-p b))
+     (and (al-test-equal (car a) (car b)) (al-test-equal (cdr a) (cdr b))))
+    (t (equal a b))))
+
+(defsubr "error" (args)
+  (error "~a" (or (and args (format nil "~a" (first args))) "error")))
+
+(defsubr "assert-true" (args)
+  (if (first args)
+      t
+      (error "~a" (al-assert-message args 1 "assertion failed: expected non-nil"))))
+
+(defsubr "assert" (args)
+  (if (first args)
+      t
+      (error "~a" (al-assert-message args 1 "assertion failed: expected non-nil"))))
+
+(defsubr "assert-nil" (args)
+  (if (null (first args))
+      t
+      (error "~a" (al-assert-message args 1 "assertion failed: expected nil"))))
+
+(defsubr "assert-equal" (args)
+  (let ((expected (first args))
+        (actual (second args)))
+    (if (al-test-equal expected actual)
+        t
+        (error "~a"
+               (al-assert-message
+                args 2
+                (format nil "assertion failed: expected ~a, got ~a"
+                        (al-to-string expected) (al-to-string actual)))))))
+
 ;;; ── 其它 ─────────────────────────────────────────────────────────────────────
 
 (defsubr "eq" (args) (eq (first args) (second args)))
