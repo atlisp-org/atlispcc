@@ -6,48 +6,79 @@
 
 ## 特性
 
-- **编译** `.lsp → .fas`，可选 `-O0`~`-O3` 优化级别
-- **反编译** `.fas → .lsp`（支持自包含 / 紧凑 stub 两种布局）
-- **反汇编 / 汇编** `.fas ↔ .lasm`（互为逆操作）
-- **多文件链接** `.fas` 合并，自动重排符号/函数索引并修复交叉引用
-- **VLX 容器** 按 Autodesk 官方 **VRTLIB-1** 布局打包 `.fas` / `.dcl` / 文本成员
-  （`LOAD` 记录 + 4 字节对齐记录表 + 16 字节文件尾），可解包、可 `info` 查看；
-  `--export` 编译 `_VLX` 导出桩
-- **语法验证与静态诊断** `check`/`verify` 覆盖 `.lsp`/`.fas`/`.zelx`/`.vlx`：
-  validate、编译校验、`verify_fas`、VLX 成员校验 + 带源码行列范围的 AST warning
-  （未定义函数/实参数量/未绑定变量/未使用变量/重复定义/危险调用）；输出文本 /
-  JSON（`warning_details`/`error_details`）/ SARIF 2.1.0（真实 region 行列）
-- **结构化产物对比** `diff` 对比 `.fas`/`.zelx`/`.vlx`/`.lsp`（nsyms、段大小、
-  首个差异偏移、符号/函数/成员/字符串差集），支持 `--json`/`--source`/`--report`
-- **无 CAD 执行与测试** `run`/`test` 用 `engine/`（SBCL）执行 `.lsp`；`.fas`/
-  `.zelx`/`.vlx` 由内置 **FAS 字节码虚拟机**（`compiler/fas_vm.py`）直接执行
-  （不经过反编译）；`test` 逐文件隔离，支持 `--json`/`--stop-on-error`，VM/引擎
-  内建 `assert*` 与常用 VLISP 函数
-- **FAS 虚拟机与差分工具** `atlispcc vm` 直接执行 `.fas` 或与源码编译产物做
-  VM 行为差分（`--diff SOURCE`）；`optdiff` 对比 `-O0..-O3` 语义并支持随机程序
-  fuzz；`roundtrip --opt-all` / `--eval` 支持逐级与语义校验
-- **工作区构建** `atlispcc build --workspace DIR` 解析 `packages/*/pkg.lsp` 与
-  `lib/src` 依赖图（拓扑顺序/环检测），共享按源码/选项/编译器版本哈希的缓存，
-  支持 `--jobs`、`--clean`、`--dry-run`
-- **依赖解析与自包含打包** `bundle` 读取 `pkg.lsp`/`.lsp`/`.prj`/`.prv`，递归解析
-  `:REQUIRED`/`:DEPENDS-ON` 依赖包与 `(require 'ns:*)` 函数库，合并/打包为 `.fas`
-  或 VRTLIB-1 `.vlx`；支持 `--incremental` 缓存、资源文件（`.dcl`/`.txt` 等）、
-  `--split-dir` 逐源文件拆分输出 + `manifest.json`
-- **增量构建与 watch** `project` 支持 `--incremental`、`--jobs N`、`--watch`；
-  `compile --listing` 输出表达式级源码行列 → 字节码偏移映射、顶层位置与反汇编
-- **CL 风格包系统** 编译期名混淆（`pkg|name`），不改变 FAS4 格式
-- **包级批量编译** `project` 子命令按 `pkg.lsp` 的 `:FILES` 或 Visual LISP
-  `.prj` 的 `:OWN-LIST` 编译全部 Lisp 源，资源文件自动跳过，输出 JSON 报告
-  （CI / Agent 可直接消费）；`:MERGED` 工程自动链接为单个模块
-- **大型 @lisp 包支持** 顶层 `(progn ...)` 包裹、条件/嵌套 defun、
-  多 kwote 回调（`(function (lambda ...))`）与 >256 符号大文件
-  （5 字节 USUBR / 6 字节 FUNC 宽格式）均可编译，产物在 CAD 完整加载运行
-- **kwote 机制** `(function (lambda ...))` 内嵌 `-lambda-` DEFUN、顶层
-  `(set/setq 'sym (lambda ...))` 内嵌 `-lambda-` SUBR（与 CAD 逐字节一致）
-- **反编译顶层表达式** 从 seg1 模块代码还原顶层 `setq`/`set`/`princ`/`if`/`while`/
-  `progn` 等；`roundtrip` 默认走 CLI 管线并校验反编译产物可再次编译
-- **`engine/` SBCL 运行时** 独立于 CAD/FAS 的 AutoLISP 求值环境
-  （`al-eval-source`/`al-run-file`/`al-repl`），作为编译器语义的跨校验器
+### 编译与优化
+
+- **`.lsp → .fas` 编译**：可选 `-O0`~`-O3` 优化；支持 `--analyze` 分析、
+  `--report` 编译报告、`--listing` 源码/字节码映射与 `--date`/`--salt` 可复现构建。
+- **CAD 字节码兼容**：输出 AutoCAD 紧凑 stub 格式；支持顶层 `(progn ...)` 包裹、
+  条件/嵌套 defun、多 kwote 回调（`(function (lambda ...))`）、顶层
+  `(set/setq 'sym (lambda ...))` 与 >256 符号大文件（5 字节 USUBR / 6 字节 FUNC
+  宽格式），大型 @lisp 产物可在 CAD 加载运行。
+- **源码与字节码合并**：`merge` 源码级合并（保留顶层表达式）；`link` 多 `.fas`
+  链接并自动重排符号/函数索引与交叉引用，`--merge-top-level` 支持 `setq`/`princ`/
+  `if`/`while`/`cond`/`let` 等顶层控制流合并。
+
+### 反编译与格式工具
+
+- **`.fas → .lsp` 反编译**：支持自包含 / 紧凑 stub 两种布局；还原全部 DEFUN 与
+  seg1 模块代码中的顶层表达式（`setq`/`set`/`princ`/`if`/`while`/`progn`/quote
+  常量等）；`roundtrip` 校验反编译产物可 validate 并再次编译。
+- **`.fas ↔ .lasm`**：`disasm` / `asm` 反汇编与汇编互为逆操作，校验通过时 seg0
+  逐字节一致。
+- **产物概览与分析**：`info` 查看头部/段大小/符号/函数目录；`analyze` 输出
+  调用图与依赖（text / dot / mermaid / json）。
+- **ZWCAD ZELX**：`zelx` / `unzelx` 在 `.lsp`/`.fas` 与 `.zelx` 间转换。
+
+### 检查与诊断
+
+- **统一检查门禁**：`check`/`verify` 覆盖 `.lsp`/`.fas`/`.zelx`/`.vlx`——
+  语法验证、编译校验、`verify_fas`、VLX 结构与逐 FAS 成员验证；空模块合法放行；
+  宽格式判定与编译器一致。
+- **源码位置静态诊断**：AST 级 warning 带 line/column/end 范围——未定义函数、
+  实参过多/过少、可能未绑定变量、未使用变量、重复定义、危险调用/危险命令；
+  输出文本、JSON（`warning_details`/`error_details`）与 SARIF 2.1.0（真实
+  `region` 行列范围）；`--strict` 将 warning 升级为失败。
+- **结构化对比**：`diff` 对比 `.fas`/`.zelx`/`.vlx`/`.lsp` 的 `nsyms`、段大小、
+  首个差异偏移、符号/函数/成员/字符串差集，支持 `--json`/`--source`/`--report`。
+
+### 无 CAD 执行与验证
+
+- **`run` / `test`**：`.lsp` 由 `engine/`（SBCL）执行；`.fas`/`.zelx`/`.vlx`
+  由内置 **FAS 字节码虚拟机**（`compiler/fas_vm.py`）直接解释执行，无需反编译；
+  `test` 逐文件隔离运行，支持目录自动发现、`--json`、`--stop-on-error`。
+- **内建运行时**：VM/引擎内建 `assert*` 断言与常用 VLISP 函数（`vl-string-*`、
+  `vl-list->string`、`vl-position`、`vl-every`/`vl-some`、`vl-remove-if*`、
+  `wcmatch`、`vl-catch-all-*`、`vl-princ-to-string`、`vl-symbol-*` 等）。
+- **FAS 行为差分**：`vm` 可直接执行 `.fas`，或通过 `--diff SOURCE` 比较源码
+  编译产物与目标 FAS 的运行结果/输出。
+- **优化器语义验证**：`optdiff` 对比 `-O0..-O3` 的执行语义并支持 `--fuzz N`
+  随机程序差分；`roundtrip --opt-all` 逐级往返，`--eval EXPR` 校验原源码与
+  反编译源码的 VM 语义等价。
+
+### 打包与工程构建
+
+- **`bundle` 依赖解析与打包**：读取 `pkg.lsp`/`.lsp`/`.prj`/`.prv`，递归解析
+  `:REQUIRED`/`:DEPENDS-ON` 依赖包与 `(require 'ns:*)` 函数库，合并/打包为
+  `.fas` 或 VRTLIB-1 `.vlx`；支持资源文件（`.dcl`/`.txt` 等）、`--incremental`
+  缓存；缺失资源/未解析库引用降级为 warning。
+- **`bundle --split-dir`**：按源文件拆分编译为独立 `.fas`（`lib/<ns>/...`、
+  `<包名>/...`），复制资源并生成 `manifest.json`（模块/加载顺序/资源/编译记录）。
+- **VRTLIB-1 容器**：`build-vlx` / `unpack-vlx` 按 Autodesk 官方布局打包/解包
+  `.fas`/`.dcl`/文本成员（`LOAD` 记录 + 4 字节对齐记录表 + 16 字节文件尾），
+  支持 `--export` 生成 `_VLX` 导出桩、`--prv` 应用规范与加载桩生成。
+- **批量与增量构建**：`project` 按 `pkg.lsp` 的 `:FILES` 或 Visual LISP `.prj`
+  批量编译（跳过资源、输出 JSON 报告、`:MERGED` 自动链接），支持
+  `--incremental`、`--jobs N`、`--watch`。
+- **工作区构建 `build`**：`atlispcc build --workspace DIR` 解析
+  `packages/*/pkg.lsp` 与 `lib/src` 依赖图（节点/边/拓扑序/环检测），共享按
+  源码/选项/编译器版本哈希的缓存，支持 `--jobs`、`--clean`、`--dry-run`。
+
+### 运行时与扩展
+
+- **CL 风格包系统**：`defpackage`/`in-package` 编译期名混淆（`pkg|name`），
+  不改变 FAS4 格式。
+- **`engine/` SBCL 运行时**：独立于 CAD/FAS 的 AutoLISP 求值环境
+  （`al-eval-source`/`al-run-file`/`al-repl`），作为编译器语义的跨校验器。
 
 ## 安装
 

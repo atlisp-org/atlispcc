@@ -9,60 +9,95 @@ compact-stub layout produced by the AutoCAD compiler and loads and runs inside C
 
 ## Features
 
-- **Compile** `.lsp → .fas` with optional `-O0`…`-O3` optimization levels
-- **Decompile** `.fas → .lsp` (self-contained and compact-stub layouts; restores
-  top-level expressions from seg1 module code as well as all defuns)
-- **Disassemble / assemble** `.fas ↔ .lasm` (exact inverses)
-- **Multi-file linking** merges `.fas` files, renumbers symbols/functions and fixes
-  cross references
-- **VLX container** packs `.fas` / `.dcl` / text members in the official
-  **VRTLIB-1** layout (`LOAD` record + 4-byte-aligned record table + 16-byte
-  footer); supports unpacking and `info`; `--export` compiles a `_VLX` export stub
-- **Syntax validation and static diagnostics** — `check`/`verify` for
-  `.lsp`/`.fas`/`.zelx`/`.vlx`: validate, compile verification, `verify_fas`, VLX
-  member checks plus source-positioned AST warnings (undefined functions, argument
-  count mismatch, possibly unbound/unused variables, duplicate definitions,
-  dangerous calls); text / JSON (`warning_details`/`error_details`) / SARIF 2.1.0
-  with real `region` line/column ranges
-- **Structural diff** — `diff` compares `.fas`/`.zelx`/`.vlx`/`.lsp` (nsyms, segment
-  sizes, first-diff offsets, symbol/function/member/string sets) with
-  `--json`/`--source`/`--report`
-- **Headless execution and tests** — `run`/`test` execute `.lsp` via `engine/` (SBCL)
-  and execute `.fas`/`.zelx`/`.vlx` directly in the built-in **FAS bytecode VM**
-  (`verify_fas` validated, no decompile round-trip); `atlispcc vm` executes/diffs
-  artifacts directly; isolated per-file tests, `assert*` and common VLISP built-ins
-- **Optimizer semantic differential** — `optdiff` compiles `-O0..-O3` and compares VM
-  results/output; `--fuzz N`; `roundtrip --opt-all`; `roundtrip --eval` source vs
-  decompiled semantic check
-- **Workspace build** — `atlispcc build --workspace DIR` builds a package/lib
-  dependency graph (topological order + cycle detection) with a shared hash cache
-  keyed by source/options/compiler version; `--jobs`, `--clean`
-- **Source-position diagnostics** — AST nodes carry line/column ranges; `check --json`
-  adds `warning_details`/`error_details` and `check --sarif` emits `region`
-  start/end positions; `--listing` includes expression→bytecode offset maps
-- **Dependency resolution and self-contained packaging** — `bundle` reads
-  `pkg.lsp`/`.lsp`/`.prj`/`.prv`, resolves `:REQUIRED`/`:DEPENDS-ON` packages and
-  `(require 'ns:*)` library namespaces, and packs into `.fas` or VRTLIB-1 `.vlx`;
-  supports `--incremental` caching and resources (`.dcl`/`.txt` etc.)
-- **Incremental builds and watch** — `project --incremental --jobs N --watch`;
-  `compile --listing` maps source lines/bytecode offsets to disassembly
-- **CL-style package system** with compile-time name mangling (`pkg|name`) that
-  leaves the FAS4 format untouched
-- **Project-level batch builds** — `project` compiles every Lisp source listed in
-  `pkg.lsp` (`:FILES`) or a Visual LISP `.prj` (`:OWN-LIST`), skips resources, and
-  emits a JSON report for CI/agents; `:MERGED` projects are linked into one module
-- **Large @lisp packages** — top-level `(progn ...)` wrappers, conditional/nested
-  defuns, multiple kwote callbacks (`(function (lambda ...))`) and files with more
-  than 256 symbols (5-byte USUBR / 6-byte FUNC wide forms) all compile and load in CAD
-- **kwote mechanism** — `(function (lambda ...))` becomes an embedded `-lambda-`
-  DEFUN; top-level `(set/setq 'sym (lambda ...))` becomes an embedded `-lambda-`
-  SUBR (byte-for-byte identical to CAD output)
-- **Top-level decompilation** restores seg1 module-code top-level `setq`/`set`/
-  `princ`/`if`/`while`/`progn` forms; `roundtrip` defaults to the CLI pipeline and
-  checks that decompiled output recompiles
-- **`engine/` SBCL runtime** — an AutoLISP evaluation environment independent of
-  CAD/FAS (`al-eval-source` / `al-run-file` / `al-repl`) used to cross-check
-  compiler semantics
+### Compilation and optimization
+
+- **`.lsp → .fas` compilation** — optional `-O0`…`-O3` optimization, `--analyze`,
+  `--report`, source/bytecode `--listing` maps, and reproducible builds via
+  `--date` / `--salt`.
+- **CAD bytecode compatibility** — emits AutoCAD compact-stub format; supports
+  top-level `(progn ...)` wrappers, conditional/nested defuns, multiple kwote
+  callbacks (`(function (lambda ...))`), top-level `(set/setq 'sym (lambda ...))`,
+  and files with more than 256 symbols (5-byte USUBR / 6-byte FUNC wide forms);
+  large @lisp artifacts load and run in CAD.
+- **Source and bytecode merging** — `merge` concatenates sources (preserving
+  top-level expressions); `link` merges multiple `.fas` files with symbol/function
+  renumbering and cross-reference repair, and `--merge-top-level` supports top-level
+  control flow (`setq`/`princ`/`if`/`while`/`cond`/`let`).
+
+### Decompilation and format tools
+
+- **`.fas → .lsp` decompilation** — supports self-contained and compact-stub
+  layouts; restores all defuns plus seg1 module-code top-level expressions
+  (`setq`/`set`/`princ`/`if`/`while`/`progn`/quoted constants); `roundtrip` checks
+  that decompiled output validates and recompiles.
+- **`.fas ↔ .lasm`** — `disasm` / `asm` are exact inverses; validated round trips
+  preserve seg0 byte-for-byte.
+- **Artifact overview and analysis** — `info` shows headers, segment sizes,
+  symbols and function catalog; `analyze` emits call/dependency graphs in text,
+  dot, mermaid or JSON.
+- **ZWCAD ZELX** — `zelx` / `unzelx` convert between `.lsp`/`.fas` and `.zelx`.
+
+### Verification and diagnostics
+
+- **Unified check gate** — `check`/`verify` cover `.lsp`/`.fas`/`.zelx`/`.vlx`:
+  syntax validation, compile verification, `verify_fas`, VLX structure checks and
+  per-member FAS verification; empty modules are valid; wide-format detection
+  matches the compiler.
+- **Source-positioned static diagnostics** — AST warnings with line/column/end
+  ranges: undefined functions, too few/many arguments, possibly unbound variables,
+  unused variables, duplicate definitions, dangerous calls/commands; text, JSON
+  (`warning_details`/`error_details`) and SARIF 2.1.0 (real `region` positions);
+  `--strict` upgrades warnings to failures.
+- **Structural diff** — `diff` compares `.fas`/`.zelx`/`.vlx`/`.lsp` for `nsyms`,
+  segment sizes, first-diff offsets and symbol/function/member/string set
+  differences, with `--json`/`--source`/`--report`.
+
+### Headless execution and validation
+
+- **`run` / `test`** — `.lsp` runs on the SBCL `engine/`; `.fas`/`.zelx`/`.vlx`
+  run directly in the built-in **FAS bytecode VM** (`compiler/fas_vm.py`) without
+  decompilation; `test` isolates each file and supports directory discovery,
+  `--json` and `--stop-on-error`.
+- **Built-in runtime** — VM/engine provide `assert*` assertions and common VLISP
+  functions (`vl-string-*`, `vl-list->string`, `vl-position`, `vl-every`/`vl-some`,
+  `vl-remove-if*`, `wcmatch`, `vl-catch-all-*`, `vl-princ-to-string`,
+  `vl-symbol-*`, etc.).
+- **FAS behavior diff** — `vm` executes `.fas` directly or compares a fresh source
+  build with a target FAS via `--diff SOURCE` (results and captured output).
+- **Optimizer semantic validation** — `optdiff` compares `-O0..-O3` execution
+  semantics and supports `--fuzz N` random-program differential testing;
+  `roundtrip --opt-all` validates all levels and `--eval EXPR` checks source vs
+  decompiled VM equivalence.
+
+### Packaging and project builds
+
+- **`bundle` dependency resolution and packaging** — reads `pkg.lsp`/`.lsp`/`.prj`/
+  `.prv`, recursively resolves `:REQUIRED`/`:DEPENDS-ON` packages and
+  `(require 'ns:*)` libraries, and packs into `.fas` or VRTLIB-1 `.vlx`; supports
+  resources (`.dcl`/`.txt` etc.), `--incremental` caching, and downgrades missing
+  resources/unresolved libraries to warnings.
+- **`bundle --split-dir`** — compiles each source to a separate `.fas`
+  (`lib/<ns>/...`, `<package>/...`), copies resources, and writes `manifest.json`
+  (modules/load order/resources/compile records).
+- **VRTLIB-1 containers** — `build-vlx` / `unpack-vlx` pack/unpack `.fas`/`.dcl`/
+  text members in the official layout (`LOAD` record + 4-byte-aligned record table
+  + 16-byte footer); `--export` builds the `_VLX` export stub; `--prv` supports
+  application specs and load stubs.
+- **Batch and incremental builds** — `project` builds every `:FILES` source in
+  `pkg.lsp` or Visual LISP `.prj` (skipping resources, JSON reports, `:MERGED`
+  linking), with `--incremental`, `--jobs N` and `--watch`.
+- **Workspace build** — `atlispcc build --workspace DIR` resolves the
+  `packages/*/pkg.lsp` + `lib/src` dependency graph (nodes/edges/topological
+  order/cycle detection) with a shared cache keyed by source/options/compiler
+  version; supports `--jobs`, `--clean` and `--dry-run`.
+
+### Runtime and extensibility
+
+- **CL-style package system** — compile-time name mangling (`pkg|name`) from
+  `defpackage`/`in-package` without changing the FAS4 format.
+- **`engine/` SBCL runtime** — AutoLISP evaluation environment independent of
+  CAD/FAS (`al-eval-source`/`al-run-file`/`al-repl`) used as a compiler semantics
+  cross-checker.
 
 ## Installation
 
