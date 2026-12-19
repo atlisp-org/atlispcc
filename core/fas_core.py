@@ -776,13 +776,11 @@ def build_module_id_slots(res_data: bytes, nsyms: int) -> dict:
             table_idx = 0 if module_id is None else 1
             if table_idx == 1:
                 mslot = var_pos + st_init
-                # 登记所有 module_id（结构化 LIST/CONS/FUNC 及 STRING 常量）：
-                # 函数体字符串常量（多个函数/混合文件）常落在 module_id 槽，
-                # 例如 11_top_level 的 `(princ "Hello from lib!")` 操作数指向
-                # 该槽而非 symbol_slots[idx]。SYMBOL 仍保持不登记（符号槽重复，
-                # 纳入会破坏 symbol_slots 回退）。
-                is_symbol = isinstance(module_id, tuple) and len(module_id) == 2 and module_id[0] == "SYMBOL"
-                if module_id is not None and not is_symbol:
+                # 登记所有 module_id（结构化 LIST/CONS/FUNC、STRING 常量、
+                # SYMBOL 参数/符号）：混合/多函数文件的最后一个参数或字符串
+                # 常量常落在 module_id 槽（如 mixed1 的 A、11_top_level 的
+                # "Hello from lib!"），操作数 idx+1 指向该槽。
+                if module_id is not None:
                     result[mslot] = module_id
             for idx in range(var_pos + st_init - 1, var_pos - 1, -1):
                 if not stack:

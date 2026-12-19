@@ -54,6 +54,10 @@ def encode_op_u16(op: int, val: int) -> bytes:
     return struct.pack('<BH', op, val)
 
 
+def encode_op_s16(op: int, val: int) -> bytes:
+    return struct.pack('<Bh', op, val)
+
+
 def encode_op_u8(op: int, val: int) -> bytes:
     return struct.pack('<BB', op, val & 0xFF)
 

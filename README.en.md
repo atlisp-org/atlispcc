@@ -10,14 +10,42 @@ compact-stub layout produced by the AutoCAD compiler and loads and runs inside C
 ## Features
 
 - **Compile** `.lsp → .fas` with optional `-O0`…`-O3` optimization levels
-- **Decompile** `.fas → .lsp` (self-contained and compact-stub layouts)
+- **Decompile** `.fas → .lsp` (self-contained and compact-stub layouts; restores
+  top-level expressions from seg1 module code as well as all defuns)
 - **Disassemble / assemble** `.fas ↔ .lasm` (exact inverses)
 - **Multi-file linking** merges `.fas` files, renumbers symbols/functions and fixes
   cross references
 - **VLX container** packs `.fas` / `.dcl` / text members in the official
   **VRTLIB-1** layout (`LOAD` record + 4-byte-aligned record table + 16-byte
   footer); supports unpacking and `info`; `--export` compiles a `_VLX` export stub
-- **Syntax validation** for parenthesis balance, defun structure, symbol legality
+- **Syntax validation and static diagnostics** — `check`/`verify` for
+  `.lsp`/`.fas`/`.zelx`/`.vlx`: validate, compile verification, `verify_fas`, VLX
+  member checks plus source-positioned AST warnings (undefined functions, argument
+  count mismatch, possibly unbound/unused variables, duplicate definitions,
+  dangerous calls); text / JSON (`warning_details`/`error_details`) / SARIF 2.1.0
+  with real `region` line/column ranges
+- **Structural diff** — `diff` compares `.fas`/`.zelx`/`.vlx`/`.lsp` (nsyms, segment
+  sizes, first-diff offsets, symbol/function/member/string sets) with
+  `--json`/`--source`/`--report`
+- **Headless execution and tests** — `run`/`test` execute `.lsp` via `engine/` (SBCL)
+  and execute `.fas`/`.zelx`/`.vlx` directly in the built-in **FAS bytecode VM**
+  (`verify_fas` validated, no decompile round-trip); `atlispcc vm` executes/diffs
+  artifacts directly; isolated per-file tests, `assert*` and common VLISP built-ins
+- **Optimizer semantic differential** — `optdiff` compiles `-O0..-O3` and compares VM
+  results/output; `--fuzz N`; `roundtrip --opt-all`; `roundtrip --eval` source vs
+  decompiled semantic check
+- **Workspace build** — `atlispcc build --workspace DIR` builds a package/lib
+  dependency graph (topological order + cycle detection) with a shared hash cache
+  keyed by source/options/compiler version; `--jobs`, `--clean`
+- **Source-position diagnostics** — AST nodes carry line/column ranges; `check --json`
+  adds `warning_details`/`error_details` and `check --sarif` emits `region`
+  start/end positions; `--listing` includes expression→bytecode offset maps
+- **Dependency resolution and self-contained packaging** — `bundle` reads
+  `pkg.lsp`/`.lsp`/`.prj`/`.prv`, resolves `:REQUIRED`/`:DEPENDS-ON` packages and
+  `(require 'ns:*)` library namespaces, and packs into `.fas` or VRTLIB-1 `.vlx`;
+  supports `--incremental` caching and resources (`.dcl`/`.txt` etc.)
+- **Incremental builds and watch** — `project --incremental --jobs N --watch`;
+  `compile --listing` maps source lines/bytecode offsets to disassembly
 - **CL-style package system** with compile-time name mangling (`pkg|name`) that
   leaves the FAS4 format untouched
 - **Project-level batch builds** — `project` compiles every Lisp source listed in
@@ -29,6 +57,9 @@ compact-stub layout produced by the AutoCAD compiler and loads and runs inside C
 - **kwote mechanism** — `(function (lambda ...))` becomes an embedded `-lambda-`
   DEFUN; top-level `(set/setq 'sym (lambda ...))` becomes an embedded `-lambda-`
   SUBR (byte-for-byte identical to CAD output)
+- **Top-level decompilation** restores seg1 module-code top-level `setq`/`set`/
+  `princ`/`if`/`while`/`progn` forms; `roundtrip` defaults to the CLI pipeline and
+  checks that decompiled output recompiles
 - **`engine/` SBCL runtime** — an AutoLISP evaluation environment independent of
   CAD/FAS (`al-eval-source` / `al-run-file` / `al-repl`) used to cross-check
   compiler semantics
@@ -56,15 +87,19 @@ python -m tools.validate output.lsp                          # validate
 ## CLI quick reference
 
 ```sh
-atlispcc compile [-O {0,1,2,3}] <input.lsp> [output.fas]        # compile
-atlispcc decompile <input.fas> [output.lsp]                      # FAS → Lisp
+atlispcc compile [-O {0,1,2,3}] <input.lsp> [output.fas] [--listing [FILE]]  # compile
+atlispcc decompile <input.fas> [output.lsp]                      # FAS → Lisp (incl. top-level forms)
 atlispcc disasm <input.fas> [output.lasm]                        # FAS → bytecode listing
 atlispcc asm <input.lasm> [output.fas]                           # .lasm → FAS
 atlispcc validate <input.lsp>                                    # validate syntax
 atlispcc check|verify <paths...> [--json] [--sarif] [--strict]   # source/artifact safety gate
-atlispcc run <file.lsp...> [--eval EXPR] [--print]               # headless run (engine/ SBCL)
-atlispcc test <files|dirs...> [--json] [--stop-on-error]         # headless tests (assert*)
-atlispcc bundle <pkg|pkg.lsp|file.lsp> [-o OUT] [--format vlx|fas|both]  # resolve deps + pack
+atlispcc run <file.lsp|file.fas...> [--eval EXPR] [--print]      # headless run (.lsp=SBCL engine, .fas=FAS VM)
+atlispcc test <files|dirs...> [--json] [--stop-on-error]         # headless tests (assert*, .fas via VM)
+atlispcc vm <file.fas|.zelx|.vlx> [--eval EXPR] [--print] [--diff SOURCE] [--json]  # direct FAS bytecode VM / source diff
+atlispcc optdiff [source] [--eval EXPR] [--levels 0,1,2,3] [--fuzz N --seed S]      # optimizer semantic diff/fuzz
+atlispcc build --workspace <packages-dir> [-o OUT] [--incremental] [--cache-dir DIR] [--jobs N] [--clean]  # workspace graph + build
+atlispcc bundle <pkg|pkg.lsp|file.lsp|.prj|.prv> [-o OUT] [--format vlx|fas|both] [--incremental] [--split-dir DIR]  # resolve deps + pack/split
+atlispcc diff <a> <b> [--json] [--source]                        # structural diff
 atlispcc link [-o OUTPUT] <input.fas> <input.fas> [...] [--merge-top-level]  # link FAS files
 atlispcc merge <a.lsp> <b.lsp> [...] -o merged.fas               # merge sources (keeps top-level forms)
 atlispcc build-vlx <input...> -o output.vlx [--export ...]       # build a VRTLIB-1 VLX
@@ -73,8 +108,8 @@ atlispcc zelx <input.lsp|input.fas> [output.zelx]                # build a ZWCAD
 atlispcc unzelx <input.zelx> [output.fas]                        # recover FAS from ZELX
 atlispcc info <input.fas|input.zelx|input.vlx> [--json]          # quick overview
 atlispcc analyze [-f text|dot|mermaid|json] [-o OUT] [--no-cc] <lsp|fas>
-atlispcc roundtrip <input.lsp> [-O {0,1,2,3}] [--keep]           # round-trip smoke test
-atlispcc project <pkg.lsp|dir|file.prj> [-o OUTDIR] [-O 0..3] [--json]  # batch build
+atlispcc roundtrip <input.lsp> [-O {0,1,2,3}] [--pipeline cli|bare] [--opt-all] [--eval EXPR] [--keep]  # round-trip/opt/semantic check
+atlispcc project <pkg.lsp|dir|file.prj> [-o OUTDIR] [-O 0..3] [--incremental] [--jobs N] [--watch]  # batch build
 ```
 
 With no subcommand it defaults to `compile`: `atlispcc <input.lsp> [output.fas]`
@@ -94,8 +129,8 @@ atlispcc merge a.lsp b.lsp -o merged.fas --keep-source merged.lsp   # keep merge
 - Inputs are concatenated in command-line order and compiled **once**, so
   top-level expressions run in source order
 - `--keep-source` writes the merged `.lsp` for review or reuse
-- `.fas` inputs are refused by default (decompilation does not preserve
-  top-level expressions); pass `--allow-lossy-fas` to merge defun bodies only
+- `.fas` inputs are refused by default (decompiler fidelity for top-level/complex
+  forms is still bounded); pass `--allow-lossy-fas` to merge defun bodies only
   (a warning is printed)
 
 ### Link FAS files (link)
@@ -107,10 +142,9 @@ are dropped (with a warning). Pass `--merge-top-level` to merge them too:
 atlispcc link a.fas b.fas -o merged.fas --merge-top-level
 ```
 
-- Supports **linear top-level statements** (`setq` / `princ` / ordinary calls),
-  executed in input order
-- Module code containing `if` / `while` / `let` / command registration (`c:`) /
-  lambda is **rejected explicitly** instead of producing wrong bytecode
+- Supports top-level `setq` / `princ` / calls plus control-flow module code such as
+  `if` / `while` / `cond` / `let` (branch relative offsets are relocated), executed in
+  input order
 - Top-level statements run after all function registration, so they may call any
   merged function
 - Output is still one compact stub `.fas`, loadable with `(load "merged.fas")`
@@ -205,6 +239,12 @@ atlispcc decompile input.fas output.lsp
 python -m decompiler.fas4_decompiler input.fas output.lsp
 ```
 
+Supports self-contained and compact-stub layouts; restores all defuns plus top-level
+expressions in seg1 module code (`setq`/`set`/`princ`/`if`/`while`/`progn`/quoted
+constants). Docstrings are not stored in FAS (matching CAD compiler behavior; compare
+tools ignore them). Complex top-level/nested defun forms may still have decompiler
+semantic edge cases; use `diff`/`roundtrip` to inspect specific outputs.
+
 ### validate — syntax check
 
 ```sh
@@ -229,6 +269,8 @@ atlispcc roundtrip app.lsp          # O0 (default CLI pipeline)
 atlispcc roundtrip app.lsp -O2      # with optimization
 atlispcc roundtrip app.lsp -O2 --keep   # keep intermediates and print their paths
 atlispcc roundtrip app.lsp --pipeline bare  # legacy bare in-memory pipeline
+atlispcc roundtrip app.lsp --opt-all     # validate -O0..-O3
+atlispcc roundtrip app.lsp --eval "(main 3)" --eval "(get-version)"  # VM semantic check
 ```
 
 - **Pipeline**: defaults to `cli` (same as `atlispcc compile`) — top-level expressions
@@ -237,8 +279,11 @@ atlispcc roundtrip app.lsp --pipeline bare  # legacy bare in-memory pipeline
 - The decompiled source is also validated and recompiled (`decompiled → compile: OK/FAIL`).
 - The report lists defun/string counts for the original and the decompiled output,
   plus missing/extra items and every string.
+- `--opt-all` runs the roundtrip for every optimization level; `--eval EXPR`
+  additionally compiles the original and decompiled sources and compares FAS VM
+  evaluation results/output.
 - Exit code: 0 = PASS, 1 = FAIL (differences, validation failure, recompile failure,
-  or a compile/decompile exception).
+  semantic mismatch, or a compile/decompile exception).
 
 ### check / verify — unified source/artifact safety gate
 
@@ -248,12 +293,18 @@ atlispcc verify out.vlx --sarif --report check.json
 atlispcc check app.lsp --strict       # warnings become failures
 ```
 
-- `.lsp`: `tools.validate` + compile + bytecode verification;
-- `.fas`: `verify_fas`; `.zelx`: recover to FAS then verify; `.vlx`: structure check
-  + every FAS member verified;
-- text / JSON / SARIF 2.1.0 output; `--strict` upgrades warnings to failures.
+- `.lsp`: `tools.validate` + compile + bytecode verification, plus AST warnings with
+  line/column/end ranges (`undefined-function`, `too-few/many-arguments`,
+  `possibly-unbound-variable`, `unused-variable`, `duplicate-definition`,
+  `dangerous-call/command`);
+- `.fas`: `verify_fas` (empty modules are valid); `.zelx`: recover to FAS then verify;
+  `.vlx`: structure check + every FAS member verified;
+- wide-format detection matches the compiler (`nsyms > 256` or symbol slots > 256);
+- text / JSON (`warning_details`/`error_details` with positions) / SARIF 2.1.0
+  (`physicalLocation.region` with real `startLine/startColumn/endLine/endColumn`);
+  `--strict` upgrades warnings to failures.
 
-### run / test — headless execution via `engine/` (SBCL)
+### run / test — headless execution (SBCL engine + FAS VM)
 
 ```sh
 atlispcc run calc.lsp --eval "(double 21)"
@@ -261,10 +312,63 @@ atlispcc run calc.lsp --print
 atlispcc test tests/lsp-tests/ --json --report test-report.json
 ```
 
-Test files can use the engine built-ins `(assert ...)`, `(assert-true ...)`,
-`(assert-nil ...)` and `(assert-equal expected actual [msg])`. `test` runs each file
-in an isolated engine process (requires `sbcl`; override with `ATLISP_SBCL` /
-`ATLISP_ENGINE`).
+Test files can use the built-ins `(assert ...)`, `(assert-true ...)`,
+`(assert-nil ...)` and `(assert-equal expected actual [msg])`. `.lsp` tests run in an
+isolated SBCL engine process (requires `sbcl`; override with `ATLISP_SBCL` /
+`ATLISP_ENGINE`); `.fas`/`.zelx`/`.vlx` tests run directly in the built-in **FAS
+bytecode VM** (`compiler/fas_vm.py`) after `verify_fas`, without a decompile
+round-trip. `test` directory discovery includes `.lsp` and `.fas`. VM/engine provide
+common VLISP built-ins (`vl-string-*`, `vl-list->string`, `vl-position`,
+`vl-every`/`vl-some`, `vl-remove-if*`, `wcmatch`, `vl-catch-all-*`,
+`vl-princ-to-string`, ...).
+
+### vm — FAS bytecode VM
+
+`compiler/fas_vm.py` executes FAS4 instructions (seg0) and seg1 top-level module
+code directly, with no decompilation and no CAD/SBCL dependency:
+
+```sh
+atlispcc vm app.fas --eval "(add 2 3)" --eval "(main)"
+atlispcc vm app.fas --print
+atlispcc vm app.fas --diff app.lsp --eval "(main)" --json
+```
+
+- Supports arithmetic/comparisons, `if`/`cond`/`while`/`foreach`/`repeat`/`let`,
+  recursion/variadics, lists/dotted pairs/quotes, nested lambda/kwote,
+  `apply`/`mapcar`, common VLISP built-ins (`vl-*`, `wcmatch`, `vl-catch-all-*`,
+  `assert*`, etc.); CAD-only functions such as `command` are stubs.
+- Prints `=> <value>` for `--eval`; `--diff SOURCE` compiles the source to a temporary
+  FAS and compares behavior (exit 0 = identical, 1 = differences).
+- `.vlx` loads all FAS members in archive order.
+
+### optdiff — optimizer semantic differential / fuzz
+
+```sh
+atlispcc optdiff app.lsp --eval "(main)" --levels 0,1,2,3
+atlispcc optdiff --fuzz 20 --seed 1 --levels 0,3 --json
+```
+
+Compiles at each level, runs the FAS VM with the same `--eval` list, and compares
+`last_value`, stdout and per-expression results. `--fuzz N` generates deterministic
+random programs; `--report FILE` writes a JSON report.
+
+### build — workspace dependency graph and shared cache
+
+```sh
+atlispcc build --workspace ../packages -o build-out --incremental --jobs 4
+atlispcc build --workspace ../packages --dry-run --json --report build.json
+atlispcc build --workspace ../packages --clean --cache-dir build-out/.cache
+```
+
+- Discovers all `pkg.lsp` packages (including a repository-level `packages/`
+  directory), parses `:FILES`/`:REQUIRED`/`:DEPENDS-ON`, and resolves
+  `(require 'ns:*)` namespaces from `--lib-root` / auto-detected `lib/src`.
+- `graph` report contains `nodes` (`pkg:<name>` / `lib:<ns>`), `edges`, topological
+  `order`, and `cycles` (cycle errors fail the build).
+- Outputs `<outdir>/<package>/<source>.fas` and `<outdir>/lib/<ns>/<source>.fas`.
+- `--incremental` uses one shared cache keyed by source hash, options, compiler
+  version and source path; `--jobs N` compiles in parallel; `--clean` removes
+  outputs/cache; `--dry-run` lists graph/files; `--no-lib` disables lib resolution.
 
 ### bundle — dependency resolution and self-contained packaging
 
@@ -277,8 +381,25 @@ atlispcc bundle myapp.lsp --lib-root ../lib/src -o myapp.vlx
 Resolves `pkg.lsp` `:REQUIRED` / `:DEPENDS-ON` packages (`--search-path`), scans
 `(require 'ns:*)` forms and collects `../lib/src/<ns>/*.lsp` (`--lib-root`,
 auto-detected), neutralizes resolved `(require ...)` calls, and packs the merged
-sources (plus resources) into a `.fas` or VRTLIB-1 `.vlx`. Supports `--dry-run`,
-`--keep-source`, `--json` / `--report`.
+sources (plus resources) into a `.fas` or VRTLIB-1 `.vlx`. Supports `.prj` / `.prv`
+inputs, `--dry-run`, `--keep-source`, `--incremental [--cache-dir]`, `--jobs`,
+`--json` / `--report`. Missing resources and unresolved library references are
+warnings; the package's own namespace counts as provided.
+
+`--split-dir DIR` disables the merged bundle: each source is compiled to its own
+`.fas` (`lib/<ns>/...`, `<package>/...`), resources are copied to `resources/`, and
+`manifest.json` records `load_order`, `modules`, `resources` and `compiled` entries.
+
+### diff / listing / incremental builds
+
+- `atlispcc diff a b [--json] [--source]`: structural diff for `.fas`/`.zelx`/`.vlx`/`.lsp`.
+- `atlispcc compile --listing FILE`: expression-level source line/column → bytecode
+  offset map, top-level positions/module disassembly and disassembly instructions.
+- `atlispcc project --incremental --jobs N [--watch]`: cached incremental builds.
+- `atlispcc build --workspace DIR`: workspace dependency graph + shared incremental
+  build cache (`--jobs`, `--clean`, `--dry-run`).
+- `check` adds positioned AST warnings (`warning_details`/`error_details`; SARIF
+  `region` line/column ranges).
 - Note: `-O3` runs `RemoveDeadFuncs`, which drops unreferenced non-command
   functions; they disappear from the decompiled output by design. Use `-O0`/`-O2`
   when you need a complete per-function round trip.
@@ -633,6 +754,11 @@ Analysis helpers in `tools/` (shipped with the pip package, runnable with `pytho
 - `scripts/cad_verify.py` / `scripts/cad_verify_vlx.py` — live CAD verification
   (compiled-output assertions / VRTLIB-1 VLX loading with namespace exports; use
   `--remote-file probe.vlx --wait 5` when the shared directory has not refreshed)
+- `scripts/package_matrix.py` — full @lisp packages bundle/compile compatibility
+  matrix (`--dry-run` / `--bundle` / `--check` / `--json --report`)
+- `scripts/packages_compare.py` — @lisp packages CAD golden byte comparison
+  (`seg0+seg1+nsyms`; missing goldens are reported as `missing_golden`)
+- `scripts/benchmark.py` — performance benchmark (compile/decompile/link, `--json` / `--baseline`)
 - `tools.analyze_rosetta` — Rosetta code analysis
 
 Usage and output are documented in `docs/development.md`.
@@ -655,7 +781,13 @@ this project emits plain `.lsp` text.
 - `bundle` packages `pkg.lsp` dependencies, `(require 'ns:*)` library namespaces and
   resource files automatically, but does not resolve non-Lisp binary dependencies
   such as `.arx` / `.odcl`
-- Some behavior is inferred from bytecode rather than recovered from original source
+- `bundle` missing resources / unresolved library references are warnings (skipped /
+  `require` kept); `.arx` / `.odcl` are not resolved
+- `run`/`test` execute `.fas`/`.zelx`/`.vlx` in the built-in FAS VM; CAD-only
+  ActiveX/DCL/OS interactions are out of VM/engine scope (`command` etc. are stubs)
+- Some behavior is inferred from bytecode rather than recovered from original source;
+  `tests/atlisp_u.lsp` roundtrip now passes validate/recompile/missing checks, though
+  decompiled output can contain extra `-lambda-` helper defuns
 - Output may require manual cleanup
 
 ## Development

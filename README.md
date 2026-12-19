@@ -13,7 +13,28 @@
 - **VLX 容器** 按 Autodesk 官方 **VRTLIB-1** 布局打包 `.fas` / `.dcl` / 文本成员
   （`LOAD` 记录 + 4 字节对齐记录表 + 16 字节文件尾），可解包、可 `info` 查看；
   `--export` 编译 `_VLX` 导出桩
-- **语法验证** 括号平衡、defun 结构、符号合法性等检查
+- **语法验证与静态诊断** `check`/`verify` 覆盖 `.lsp`/`.fas`/`.zelx`/`.vlx`：
+  validate、编译校验、`verify_fas`、VLX 成员校验 + 带源码行列范围的 AST warning
+  （未定义函数/实参数量/未绑定变量/未使用变量/重复定义/危险调用）；输出文本 /
+  JSON（`warning_details`/`error_details`）/ SARIF 2.1.0（真实 region 行列）
+- **结构化产物对比** `diff` 对比 `.fas`/`.zelx`/`.vlx`/`.lsp`（nsyms、段大小、
+  首个差异偏移、符号/函数/成员/字符串差集），支持 `--json`/`--source`/`--report`
+- **无 CAD 执行与测试** `run`/`test` 用 `engine/`（SBCL）执行 `.lsp`；`.fas`/
+  `.zelx`/`.vlx` 由内置 **FAS 字节码虚拟机**（`compiler/fas_vm.py`）直接执行
+  （不经过反编译）；`test` 逐文件隔离，支持 `--json`/`--stop-on-error`，VM/引擎
+  内建 `assert*` 与常用 VLISP 函数
+- **FAS 虚拟机与差分工具** `atlispcc vm` 直接执行 `.fas` 或与源码编译产物做
+  VM 行为差分（`--diff SOURCE`）；`optdiff` 对比 `-O0..-O3` 语义并支持随机程序
+  fuzz；`roundtrip --opt-all` / `--eval` 支持逐级与语义校验
+- **工作区构建** `atlispcc build --workspace DIR` 解析 `packages/*/pkg.lsp` 与
+  `lib/src` 依赖图（拓扑顺序/环检测），共享按源码/选项/编译器版本哈希的缓存，
+  支持 `--jobs`、`--clean`、`--dry-run`
+- **依赖解析与自包含打包** `bundle` 读取 `pkg.lsp`/`.lsp`/`.prj`/`.prv`，递归解析
+  `:REQUIRED`/`:DEPENDS-ON` 依赖包与 `(require 'ns:*)` 函数库，合并/打包为 `.fas`
+  或 VRTLIB-1 `.vlx`；支持 `--incremental` 缓存、资源文件（`.dcl`/`.txt` 等）、
+  `--split-dir` 逐源文件拆分输出 + `manifest.json`
+- **增量构建与 watch** `project` 支持 `--incremental`、`--jobs N`、`--watch`；
+  `compile --listing` 输出表达式级源码行列 → 字节码偏移映射、顶层位置与反汇编
 - **CL 风格包系统** 编译期名混淆（`pkg|name`），不改变 FAS4 格式
 - **包级批量编译** `project` 子命令按 `pkg.lsp` 的 `:FILES` 或 Visual LISP
   `.prj` 的 `:OWN-LIST` 编译全部 Lisp 源，资源文件自动跳过，输出 JSON 报告
@@ -23,6 +44,8 @@
   （5 字节 USUBR / 6 字节 FUNC 宽格式）均可编译，产物在 CAD 完整加载运行
 - **kwote 机制** `(function (lambda ...))` 内嵌 `-lambda-` DEFUN、顶层
   `(set/setq 'sym (lambda ...))` 内嵌 `-lambda-` SUBR（与 CAD 逐字节一致）
+- **反编译顶层表达式** 从 seg1 模块代码还原顶层 `setq`/`set`/`princ`/`if`/`while`/
+  `progn` 等；`roundtrip` 默认走 CLI 管线并校验反编译产物可再次编译
 - **`engine/` SBCL 运行时** 独立于 CAD/FAS 的 AutoLISP 求值环境
   （`al-eval-source`/`al-run-file`/`al-repl`），作为编译器语义的跨校验器
 
@@ -46,25 +69,29 @@ python -m tools.validate output.lsp                          # 验证
 ## CLI 快速参考
 
 ```sh
-atlispcc compile [-O {0,1,2,3}] <input.lsp> [output.fas]        # 编译
-atlispcc decompile <input.fas> [output.lsp]                      # 反编译 FAS → Lisp
+atlispcc compile [-O {0,1,2,3}] <input.lsp> [output.fas] [--listing [FILE]]  # 编译
+atlispcc decompile <input.fas> [output.lsp]                      # 反编译 FAS → Lisp（含顶层表达式）
 atlispcc disasm <input.fas> [output.lasm]                        # 反汇编 FAS → 字节码指令列表
- atlispcc asm <input.lasm> [output.fas]                           # 汇编 .lasm → FAS
- atlispcc validate <input.lsp>                                     # 验证
- atlispcc check|verify <paths...> [--json] [--sarif] [--strict]    # 源码/产物统一检查门禁
- atlispcc run <file.lsp...> [--eval EXPR] [--print]                # 无 CAD 执行（engine/ SBCL）
- atlispcc test <files|dirs...> [--json] [--stop-on-error]          # 无 CAD 测试（assert*）
- atlispcc bundle <pkg|pkg.lsp|file.lsp> [-o OUT] [--format vlx|fas|both]  # 依赖解析 + 自包含打包
- atlispcc link [-o OUTPUT] <input.fas> <input.fas> [...] [--merge-top-level]  # 链接 FAS
- atlispcc merge <a.lsp> <b.lsp> [...] -o merged.fas               # 源码级合并（保留顶层表达式）
- atlispcc build-vlx <input...> -o output.vlx [--export ...]      # 构建 VRTLIB-1 VLX
- atlispcc unpack-vlx <input.vlx> [-o DIR] [--list]               # 解包 VLX 成员
- atlispcc zelx <input.lsp|input.fas> [output.zelx]                # 构建 ZWCAD ZELX
- atlispcc unzelx <input.zelx> [output.fas]                        # ZELX 恢复为 FAS
- atlispcc info <input.fas|input.zelx|input.vlx> [--json]          # 快速概览：头/段/函数目录
- atlispcc analyze [-f text|dot|mermaid|json] [-o OUT] [--no-cc] <lsp|fas>  # 调用图/依赖分析
- atlispcc roundtrip <input.lsp> [-O {0,1,2,3}] [--keep]           # 往返冒烟测试
- atlispcc project <pkg.lsp|包目录|file.prj> [-o OUTDIR] [-O 0..3] [--json]  # 批量编译
+atlispcc asm <input.lasm> [output.fas]                           # 汇编 .lasm → FAS
+atlispcc validate <input.lsp>                                     # 验证
+atlispcc check|verify <paths...> [--json] [--sarif] [--strict]    # 源码/产物统一检查门禁
+atlispcc run <file.lsp|file.fas...> [--eval EXPR] [--print]       # 无 CAD 执行（.lsp=SBCL engine；.fas=FAS VM）
+atlispcc test <files|dirs...> [--json] [--stop-on-error]          # 无 CAD 测试（assert*，FAS 直接 VM）
+atlispcc vm <file.fas|.zelx|.vlx> [--eval EXPR] [--print] [--diff SOURCE] [--json]  # 直接执行 FAS 字节码 / 与源码对比
+atlispcc optdiff [source] [--eval EXPR] [--levels 0,1,2,3] [--fuzz N --seed S]      # 优化级别语义差分/fuzz
+atlispcc build --workspace <packages目录> [-o OUT] [--incremental] [--cache-dir DIR] [--jobs N] [--clean]  # 工作区依赖图+build
+atlispcc bundle <pkg|pkg.lsp|file.lsp|file.prj|file.prv> [-o OUT] [--format vlx|fas|both] [--incremental] [--split-dir DIR]  # 依赖解析 + 打包/拆分
+atlispcc diff <a> <b> [--json] [--source]                         # .fas/.zelx/.vlx/.lsp 结构化对比
+atlispcc link [-o OUTPUT] <input.fas> <input.fas> [...] [--merge-top-level]  # 链接 FAS
+atlispcc merge <a.lsp> <b.lsp> [...] -o merged.fas               # 源码级合并（保留顶层表达式）
+atlispcc build-vlx <input...> -o output.vlx [--export ...]      # 构建 VRTLIB-1 VLX
+atlispcc unpack-vlx <input.vlx> [-o DIR] [--list]               # 解包 VLX 成员
+atlispcc zelx <input.lsp|input.fas> [output.zelx]                # 构建 ZWCAD ZELX
+atlispcc unzelx <input.zelx> [output.fas]                        # ZELX 恢复为 FAS
+atlispcc info <input.fas|input.zelx|input.vlx> [--json]          # 快速概览：头/段/函数目录
+atlispcc analyze [-f text|dot|mermaid|json] [-o OUT] [--no-cc] <lsp|fas>  # 调用图/依赖分析
+atlispcc roundtrip <input.lsp> [-O {0,1,2,3}] [--pipeline cli|bare] [--opt-all] [--eval EXPR] [--keep]  # 往返/优化/语义校验
+atlispcc project <pkg.lsp|包目录|file.prj> [-o OUTDIR] [-O 0..3] [--incremental] [--jobs N] [--watch]  # 批量编译
 ```
 
 无子命令时默认为 compile：`atlispcc <input.lsp> [output.fas]`
@@ -81,8 +108,8 @@ atlispcc merge a.lsp b.lsp -o merged.fas --keep-source merged.lsp   # 保留合�
 
 - 输入按命令行顺序拼接后**一次编译**，顶层表达式按源码顺序执行
 - `--keep-source` 导出合并后的 `.lsp`，便于审查或复用
-- `.fas` 输入默认拒收——反编译不保留顶层表达式；确需合并函数体时显式加
-  `--allow-lossy-fas`（会打印警告）
+- `.fas` 输入默认拒收（反编译的顶层/复杂结构还原仍有边界）；确需合并函数体时
+  显式加 `--allow-lossy-fas`（会打印警告）
 
 ### 链接多个 FAS（link）
 
@@ -93,11 +120,10 @@ atlispcc merge a.lsp b.lsp -o merged.fas --keep-source merged.lsp   # 保留合�
 atlispcc link a.fas b.fas -o merged.fas --merge-top-level
 ```
 
-- 支持**线性顶层语句**（`setq` / `princ` / 普通函数调用等），按输入顺序执行
-- 含 `if` / `while` / `let` / 命令注册（`c:`）/ lambda 等复杂模块代码时**明确报错**，
-  不会静默产出错误字节码
+- 支持顶层 `setq` / `princ` / 普通函数调用以及 `if` / `while` / `cond` / `let`
+  等控制流模块代码（分支相对偏移自动重定位），按输入顺序执行
 - 顶层语句统一排在函数注册之后执行，因此可以调用任意合并后的函数
-- 输出仍是单个紧凑 stub `.fas`，可直接 `(load "merged.fas")`
+- 输出仍是单个紧凑 stub `.fas`，可直接 `(load "merged.fas")` 或用 `atlispcc vm` 执行
 
 > 有 `.lsp` 源码时优先用 `merge`（源码级合并，覆盖面最全）。
 
@@ -183,6 +209,13 @@ atlispcc decompile input.fas output.lsp
 python -m decompiler.fas4_decompiler input.fas output.lsp
 ```
 
+- 支持自包含 / 紧凑 stub 两种布局；函数体之外还还原 seg1 模块代码中的顶层表达式
+  （`setq`/`set`/`princ`/`if`/`while`/`progn`/quote 常量等）
+- 还原全部 DEFUN（含未被命令引用的公开函数/变参函数）；docstring 不写入 FAS
+  （与 CAD 编译行为一致，比对工具会忽略）
+- 已知复杂顶层形式（嵌套 defun/条件 defun 边界等）仍可能存在反编译语义差异；
+  可用 `diff`/`roundtrip` 检查具体产物
+
 ### validate — 语法验证
 
 ```sh
@@ -209,6 +242,10 @@ atlispcc roundtrip app.lsp -O2
 atlispcc roundtrip app.lsp -O2 --keep
 # 使用旧的裸内存管线（顶层表达式留在 seg0）
 atlispcc roundtrip app.lsp --pipeline bare
+# 校验 -O0..-O3 全部优化级别
+atlispcc roundtrip app.lsp --opt-all
+# 附加 VM 语义等价校验（原源码 vs 反编译源码）
+atlispcc roundtrip app.lsp --eval "(main 3)" --eval "(get-version)"
 ```
 
 - **管线**：默认 `cli`（与 `atlispcc compile` 一致）——顶层表达式进入 seg1 模块代码，
@@ -216,7 +253,9 @@ atlispcc roundtrip app.lsp --pipeline bare
   裸内存管线（顶层表达式留在 seg0）。
 - 输出报告 defuns/strings 原始与反编译数量及缺失/多余项；同时检查反编译产物
   是否能通过 `validate` 并再次 `compile`（`decompiled → compile: OK/FAIL`）。
-- 退出码：0=PASS，1=FAIL（比对差异、校验失败、再编译失败或编译/反编译异常均归 1）。
+- `--opt-all` 依次执行 `-O0`~`-O3` 往返；`--eval EXPR` 编译原源码与反编译源码并用
+  FAS VM 对比求值结果/输出（不一致则 FAIL）。
+- 退出码：0=PASS，1=FAIL（比对差异、校验失败、再编译失败、语义不一致或编译/反编译异常均归 1）。
 - 注意 `-O3` 的 `RemoveDeadFuncs` 会删除未被引用且非命令的函数，这类函数
   反编译后自然消失（属于有意的死代码消除，非 bug）。追求逐函数完整还原时
   用 `-O0`/`-O2`。
@@ -230,16 +269,47 @@ atlispcc check app.lsp --strict       # warning 也算失败
 ```
 
 - `.lsp`：`tools.validate` 语法/危险函数/危险命令/未使用局部变量检查 + 编译 +
-  产物字节码验证；
+  产物字节码验证；另含 AST 静态诊断 warning（带 line/column/end 范围）：
+  `undefined-function`、`too few/many arguments`、`possibly unbound variable`、
+  `unused-variable`、`duplicate-definition`、`dangerous-call/command`
 - `.fas`：`verify_fas`（UNK 误解析、符号越界、局部变量、指令流完整性、seg1 gvar 可重建）；
+  空模块（纯注释/空文件）合法放行；
 - `.zelx`：恢复为临时 `.fas` 后验证；`.vlx`：结构校验 + 逐个 FAS 成员验证；
-- 输出文本 / JSON / SARIF 2.1.0（CI 代码扫描）；警告可通过 `--strict` 升级为失败。
+- 宽格式判定与编译器一致（`nsyms > 256` 或符号槽总数 >256）；
+- 输出文本 / JSON（`warning_details`/`error_details` 含位置）/ SARIF 2.1.0
+  （`physicalLocation.region` 含真实 `startLine/startColumn/endLine/endColumn`）；
+  警告可通过 `--strict` 升级为失败。
 - 注意：加载未经校验的坏 FAS 可能导致 CAD 访问冲突（0xC0000005），建议加载前先过 `check`。
 
-### run / test — 无 CAD 执行与测试（engine/）
+### diff — 结构化产物/源码对比
 
-基于仓库 `engine/` 的 SBCL AutoLISP 运行时，无需启动 CAD（需要本机有 `sbcl`，
-可用 `ATLISP_SBCL` / `ATLISP_ENGINE` 指定）。
+```sh
+atlispcc diff a.fas b.fas --json
+atlispcc diff a.vlx b.vlx
+atlispcc diff a.lsp b.lsp
+atlispcc diff a.fas b.fas --source --report diff.json
+```
+
+- `.fas`/`.zelx`：对比 `nsyms`、seg0/seg1 大小、首个差异偏移、符号/函数集
+- `.vlx`：对比 LOAD 规格、成员名/tag/size/payload、结构校验问题
+- `.lsp`：对比 defun/字符串/符号集合及 unified diff 预览
+- 退出码 0 = 完全相同，1 = 有差异，2 = 错误
+
+### compile --listing
+
+```sh
+atlispcc compile app.lsp app.fas --listing app.lst
+atlispcc compile app.lsp app.fas --listing app.json
+```
+
+输出每个函数的源码行号/列号、seg0 偏移/大小、表达式级源码行列到 `bytecode_offset`
+映射及反汇编指令，以及顶层形式位置/模块指令（`--listing` 不带值输出到 stdout）。
+
+### run / test — 无 CAD 执行与测试（SBCL engine + FAS VM）
+
+`.lsp` 由仓库 `engine/` 的 SBCL AutoLISP 运行时执行（需要本机有 `sbcl`，可用
+`ATLISP_SBCL` / `ATLISP_ENGINE` 指定）；`.fas`/`.zelx`/`.vlx` 由内置 **FAS 字节码
+VM** 直接执行，不需要 SBCL 或 CAD。
 
 ```sh
 # 执行 .lsp（可追加 --eval 表达式并打印结果）
@@ -257,6 +327,66 @@ atlispcc test tests/lsp-tests/ --json --report test-report.json
 (assert-equal 5 (add 2 3) "add should return 5")
 (assert-nil nil)
 ```
+
+`run`/`test` 同时支持 `.fas`/`.zelx`/`.vlx`：通过内置 **FAS 字节码 VM**
+（`compiler/fas_vm.py`）直接执行 seg0 指令流与 seg1 顶层模块代码（先经
+`verify_fas` 校验），不再经反编译中转；`test` 目录模式自动发现 `.lsp` 与 `.fas`。
+`atlispcc vm` 可单独执行/对比 FAS（`--diff SOURCE` 将源码编译后与目标 FAS 做
+VM 行为差分）。VM/engine 均提供常用 VLISP 内建（`vl-string-*`、`vl-list->string`、
+`vl-position`、`vl-every`/`vl-some`、`vl-remove-if*`、`wcmatch`、`vl-catch-all-*`、
+`vl-princ-to-string` 等）。
+
+
+### vm — FAS 字节码虚拟机
+
+`compiler/fas_vm.py` 直接解析并执行 FAS4 指令流（seg0）与 seg1 顶层模块代码，
+无需反编译、无需 CAD/SBCL：
+
+```sh
+# 执行 .fas/.zelx/.vlx，追加表达式求值
+atlispcc vm app.fas --eval "(add 2 3)" --eval "(main)"
+# 打印最后一个文件的加载返回值
+atlispcc vm app.fas --print
+# 将 SOURCE 编译为临时 FAS，并把目标 FAS 的 VM 行为与源码产物逐项对比
+atlispcc vm app.fas --diff app.lsp --eval "(main)" --json
+```
+
+- 支持：算术/比较、`if`/`cond`/`while`/`foreach`/`repeat`/`let`、递归/变参、
+  列表/点对/quote、嵌套 lambda/kwote、`apply`/`mapcar`、`vl-*`/`wcmatch`/
+  `vl-catch-all-*`/`assert*` 等常用内建；`command` 等 CAD 专属函数为空实现
+- 输出 `=> <结果>`（与 `run --eval` 一致）；`--diff` 返回 0=一致、1=有差异
+- `.vlx` 按成员顺序加载其中所有 FAS 成员
+
+### optdiff — 优化器语义差分与 fuzz
+
+```sh
+# 同一源码用 -O0..-O3 编译并比较 VM 执行结果/输出
+atlispcc optdiff app.lsp --eval "(main)" --levels 0,1,2,3
+# 生成 N 个随机程序做差分（固定 seed 可复现）
+atlispcc optdiff --fuzz 20 --seed 1 --levels 0,3 --json
+```
+
+- 每个级别编译后用 FAS VM 执行同一组 `--eval`，比较 `last_value`、stdout 与每条
+  表达式结果；失败退出码 1 并输出差异摘要
+- 支持 `--report FILE` 写出 JSON 报告
+
+### build — 工作区依赖图与共享增量缓存
+
+```sh
+atlispcc build --workspace ../packages -o build-out --incremental --jobs 4
+atlispcc build --workspace ../packages --dry-run --json --report build.json
+atlispcc build --workspace ../packages --clean --cache-dir build-out/.cache
+```
+
+- 发现工作区下所有 `pkg.lsp`（以及仓库根的 `packages/` 子目录），解析
+  `:FILES`/`:REQUIRED`/`:DEPENDS-ON`，扫描 `(require 'ns:*)` 并从 `--lib-root`/
+  自动探测的 `lib/src` 收集库命名空间
+- 输出依赖图 `graph`：`nodes`（`pkg:<name>` / `lib:<ns>`）、`edges`（包/库依赖）、
+  `order`（拓扑顺序）、`cycles`（循环依赖报错）
+- 产物布局：`<outdir>/<package>/<source>.fas`、`<outdir>/lib/<ns>/<source>.fas`
+- `--incremental` 使用共享缓存（按源码哈希 + 优化级别/编码/verify/date/salt +
+  编译器版本 + 源路径生成 key）；`--jobs N` 并行编译；`--clean` 清理缓存/输出
+- `--dry-run` 只构建依赖图并列出待编译文件；`--no-lib` 跳过库解析
 
 ### bundle — 依赖解析 + 自包含打包
 
@@ -278,7 +408,18 @@ atlispcc bundle myapp.lsp --lib-root ../lib/src -o myapp.vlx
   `(require ...)` 调用会被中和为 `(progn nil)`（不依赖内核 `require`）；
 - 输出：默认 `.vlx`（可用 `--format vlx|fas|both` 或 `-o` 扩展名决定），资源文件
   一并写入 VLX；`--dry-run` 只解析不编译，`--report`/`--json` 输出结构化报告
-  （包/编译顺序、库命名空间、源码/资源清单、错误/警告）。
+  （包/编译顺序、库命名空间、源码/资源清单、错误/警告）；
+- `scripts/package_matrix.py` 可对 `../packages` 全量做编译/bundle 矩阵检查
+  （`--dry-run` / `--bundle` / `--check`，当前 645/645 编译通过、87/87 包 dry-run bundle 通过）；
+- 支持 `.prj` 工程与 `.prv` 应用清单输入；缺失资源与未解析库引用降级为
+  warning（跳过/保留 require），包自身命名空间视为已提供；
+- `--incremental [--cache-dir DIR]` 按合并源码/资源/选项哈希缓存 FAS/VLX 输出；
+- `--split-dir DIR`：不合并成单个 FAS，改为逐源文件编译到独立 `.fas`
+  （`lib/<ns>/...`、`<包名>/...`），复制资源到 `resources/`，并生成
+  `manifest.json`（`load_order`/`modules`/`resources`/`compiled`）；
+- `project` 支持 `--incremental`、`--jobs N`、`--watch [--interval S]`；
+- `check` 对 `.lsp` 额外给出带位置静态 warning（未定义函数、实参数量不匹配、
+  可能未绑定变量、未使用变量、重复定义、危险调用）。
 
 ### info — 快速概览
 
@@ -420,6 +561,8 @@ atlispcc project packages/at-landscape -o dist/at-landscape -O2
 atlispcc project packages/at-landscape --json --report build-report.json
 atlispcc project packages/at-landscape --dry-run     # 只列文件
 atlispcc project myapp.prj                           # Visual LISP 工程
+atlispcc project packages/at-landscape --incremental --jobs 4  # 增量并行
+atlispcc project packages/at-landscape --watch       # 监听变更增量重建
 ```
 
 `.prj` 支持：
@@ -438,6 +581,8 @@ atlispcc project myapp.prj                           # Visual LISP 工程
 - 单文件失败不会中断整批（`--stop-on-error` 可改为遇到错误即停）
 - 退出码：全部成功 0；有编译错误/缺文件 1
 - `--json` 输出 `summary`（ok/error/missing/skipped）与逐文件 `status/bytes/elapsed_ms/log`
+- `--incremental` 按源码/输出哈希跳过未变更文件；`--cache-dir DIR` 指定缓存目录；
+  `--jobs N` 并行编译；`--watch [--interval S]` 监听变更增量重建
 
 
 ### zelx — 构建 ZWCAD ZELX
@@ -601,6 +746,9 @@ atlispcc validate output.lsp
 - `tools.cad_probe` — MCP CAD 交互辅助（开发调试）
 - `tools.cad_dialog_killer` — 自动关闭 CAD 模态对话框（alert 等，避免阻塞 MCP 会话）；`python -m tools.cad_dialog_killer <pid> [--watch]`
 - `scripts/cad_verify.py` / `scripts/cad_verify_vlx.py` — CAD 真机验证（编译产物断言 / VRTLIB-1 VLX 加载与命名空间导出；共享目录缓存导致看不到新文件时用 `--remote-file probe.vlx --wait 5`）
+- `scripts/package_matrix.py` — @lisp packages 全量 bundle/编译兼容性矩阵（`--dry-run` / `--bundle` / `--check` / `--json --report`）
+- `scripts/packages_compare.py` — @lisp packages CAD golden 字节对拍（`seg0+seg1+nsyms`，缺失 golden 计入 `missing_golden`）
+- `scripts/benchmark.py` — 性能基准（compile/decompile/link，`--json` / `--baseline`）
 - `tools.analyze_rosetta` — Rosetta 代码分析
 
 用法与输出说明见 `docs/development.md`。
@@ -615,13 +763,19 @@ atlispcc validate output.lsp
 - `in_param` / `fas-assoc-value`
 - `fas-select-entity` / `projet_pa_projet_ar_projet`
 
-不同 CAD 平台可能无法直接加载其他平台的 `.fas` 文件，因此本项目输出纯 `.lsp` 文本。
+不同 CAD 平台可能无法直接加载其他平台的 `.fas` 文件；本项目默认生成目标平台兼容的 `.fas`，并支持反编译还原为 `.lsp`。
 
 ## 限制
 
 - `bundle` 可自动打包 `pkg.lsp` 依赖包、`(require 'ns:*)` 函数库与资源文件，但
-  不解析 `.arx`/`.odcl` 等非 Lisp 外部二进制依赖
-- 部分行为从字节码推断，非原始源码恢复
+  不解析 `.arx`/`.odcl` 等非 Lisp 外部二进制依赖；缺失资源/未解析库引用降级为
+  warning（跳过/保留 `require`）
+- `run`/`test` 对 `.fas`/`.zelx`/`.vlx` 使用内置 FAS VM 直接执行；依赖 CAD 专属
+  ActiveX/DCL/OS 交互的函数不在 VM/engine 支持范围内（`command` 等为空实现）
+- 部分行为从字节码推断，非原始源码恢复；`tests/atlisp_u.lsp` roundtrip 已通过
+  validate/再编译/缺失检查，但反编译输出仍可能包含额外 `-lambda-` 辅助函数
+- `bundle --split-dir` 保留源码中的 `(require ...)`（按模块清单加载）；缺失 golden
+  语料时 `scripts/packages_compare.py` 将未匹配项计入 `missing_golden`
 - 输出可能需要手动清理
 
 ## 开发者

@@ -26,6 +26,13 @@ def unescape_lisp_string(token: str) -> str:
     i = 0
     while i < len(body):
         if body[i] == '\\' and i + 1 < len(body):
+            # CAD unicode escapes written by the compiler for characters not
+            # representable in the ANSI codepage (emoji etc.)
+            m = re.match(r"\\[uU]\+([0-9A-Fa-f]{4})", body[i:])
+            if m:
+                result.append(chr(int(m.group(1), 16)))
+                i += 1 + len(m.group(0)) - 1
+                continue
             nxt = body[i + 1]
             if nxt == 'n':
                 result.append('\n')
@@ -39,7 +46,9 @@ def unescape_lisp_string(token: str) -> str:
             continue
         result.append(body[i])
         i += 1
-    return ''.join(result)
+    text = ''.join(result)
+    text = re.sub(r"\\[uU]\+([0-9A-Fa-f]{4})", lambda m: chr(int(m.group(1), 16)), text)
+    return text
 
 
 def extract_strings(text: str) -> List[str]:

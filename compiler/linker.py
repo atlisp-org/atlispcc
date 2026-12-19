@@ -180,11 +180,17 @@ def _encode_with_opcode(opcode: int, name: str, operands: List, short_subr: bool
 
 _MODULE_UNSUPPORTED = {
     "DEFUN", "DEFUN_ALT",
+}
+
+_CONTROL_FLOW_OPS = {
     "JMP16_IFNOT", "JMP16_IF", "JMP16_IFNOT_ALT", "JMP16_IF_ALT",
     "JMP32_IFNOT", "JUMP", "JUMP_ALT", "COND_OR", "COND_AND",
-    "GET_LOCAL", "GET_LOCAL_WIDE", "SET_LOCAL", "CLEAR_LOCAL",
-    "EXIT_IF_NOT_ZERO", "EXIT_IF_ZERO", "COPY_ELEM", "EVAL",
 }
+_BRANCH_OPS = {
+    "JMP16_IFNOT", "JMP16_IF", "JMP16_IFNOT_ALT", "JMP16_IF_ALT",
+    "JMP32_IFNOT", "JUMP", "JUMP_ALT", "COND_OR", "COND_AND",
+}
+
 
 _PUSH_OPS = {
     "PUSH_G", "PUSH_G_ALT", "PUSH_VALUE", "PUSH_INT8", "PUSH_INT32",
@@ -221,6 +227,18 @@ def _stack_effect(inst) -> int:
         return 1 - int(inst.operands[0])
     if name == "NIL":
         return 0
+    if name in ("GET_LOCAL", "GET_LOCAL_WIDE", "PUSH_G", "PUSH_G_ALT", "PUSH_VALUE",
+                "PUSH_INT8", "PUSH_INT32", "PUSH_REAL", "PUSH_NIL", "PUSH_T",
+                "DUP", "CAR", "CDR", "NOT", "ATOM", "INC", "DEC"):
+        return 1
+    if name in ("SET_LOCAL", "CLEAR_LOCAL"):
+        return -1
+    if name == "EVAL":
+        return 1 - int(inst.operands[0])
+    if name in ("CLEAR_ARGS", "INIT_ARGS", "NOP", "NIL", "JUMP", "JUMP_ALT"):
+        return 0
+    if name in _CONTROL_FLOW_OPS:
+        return -1
     raise ValueError(f"unsupported opcode in top-level code: {name}")
 
 
@@ -298,12 +316,52 @@ def _balance_bytes(insts) -> bytes:
 def _remap_module_top(
     top: bytes, insts, file_map: Dict[str, int], merged_map: Dict[str, int]
 ) -> bytes:
-    """Rewrite top-level gvar/function slots into the merged module table."""
+    """Rewrite top-level gvar/function slots into the merged module table.
+
+    Branch relative offsets are relocated from the extracted module offsets to
+    the new concatenated offsets (control flow if/while/cond/let supported).
+    """
+    from asm.opcodes import encode_op_s16, encode_usubr3, encode_func3
+
     inv = {slot: name for name, slot in file_map.items()}
+    # old (original module) offset -> new offset in extracted top bytes
+    retained = [(inst, off) for inst, off in insts]
+    orig_to_new: Dict[int, int] = {}
+    orig_offsets: List[int] = []
+    for inst, off in retained:
+        orig_to_new[inst.offset] = off
+        orig_offsets.append(inst.offset)
+
+    def map_target(target_old: int) -> int:
+        if target_old in orig_to_new:
+            return orig_to_new[target_old]
+        # first retained instruction at/after target
+        import bisect
+
+        idx = bisect.bisect_left(orig_offsets, target_old)
+        if idx < len(retained):
+            return retained[idx][1]
+        # target at/after the end of the extracted block
+        return len(top)
+
     out = bytearray()
-    for inst, off in insts:
+    for inst, off in retained:
         name = inst.op_name
-        if name in _SLOT_OPS:
+        # all rewritten instructions in this block have stable sizes except
+        # USUBR/FUNC which we encode in the same width as the original
+        if name in _BRANCH_OPS:
+            rel = int(inst.operands[0]) if inst.operands else 0
+            target_old = inst.offset + inst.size + rel
+            target_new = map_target(target_old)
+            new_rel = target_new - (len(out) + inst.size)
+            if inst.size == 5:
+                out += encode_op_s32(inst.opcode, new_rel)
+            elif inst.size == 3:
+                out += encode_op_s16(inst.opcode, new_rel)
+            else:
+                # unknown branch width: preserve raw bytes
+                out += top[off : off + inst.size]
+        elif name in _SLOT_OPS:
             idx = int(inst.operands[0])
             sym = inv.get(idx)
             if sym is None:
@@ -322,14 +380,19 @@ def _remap_module_top(
             if new is None:
                 raise ValueError(f"function {sym!r} missing from merged module table")
             flags = int(inst.operands[2]) if len(inst.operands) > 2 else 0
-            if inst.size >= 6:
-                out += encode_func(argc, new, flags)
+            if name == "FUNC":
+                if inst.size == 3:
+                    out += encode_func3(argc, new)
+                else:
+                    out += encode_func(argc, new, flags)
             else:
-                out += encode_usubr(argc, new, flags)
+                if inst.size == 3:
+                    out += encode_usubr3(argc, new)
+                else:
+                    out += encode_usubr(argc, new, flags)
         else:
-            out += top[off:off + inst.size]
+            out += top[off : off + inst.size]
     return bytes(out)
-
 
 def _build_module_code_with_top(
     n_funcs: int,
@@ -595,20 +658,29 @@ def link_fas(input_paths: List[str], output_path: str, verbose: bool = False,
         for it_type, it_val in _body:
             if it_type == "SYMBOL":
                 nm = str(it_val)
-                if nm in _func_names and nm not in _forced:
+                if merge_top_level:
+                    # Top-level symbols already occupy the module registration
+                    # area; function bodies still need their own copies in the
+                    # function gvar table (CAD cross-area duplicate slots).
+                    symtab.add_force(nm)
+                elif nm in _func_names and nm not in _forced:
                     symtab.add_force(nm)
                     _forced.add(nm)
                 elif nm not in _func_names and nm not in symtab.name_to_idx:
                     symtab.get_or_add(nm)
             elif it_type == "STRING":
-                if str(it_val) not in symtab.name_to_idx:
+                if merge_top_level:
+                    symtab.add_string(str(it_val), force=True)
+                elif str(it_val) not in symtab.name_to_idx:
                     symtab.add_string(str(it_val))
         # 非共享参数紧跟所属文件体符号
         for it_type, it_val in _file_args[_bi]:
-            if it_val not in _shared_args and it_type == "SYMBOL" and it_val not in symtab.name_to_idx:
-                symtab.get_or_add(it_val)
-            elif it_val not in _shared_args and it_type == "STRING" and str(it_val) not in symtab.name_to_idx:
-                symtab.add_string(str(it_val))
+            if it_val not in _shared_args and it_type == "SYMBOL":
+                if merge_top_level or it_val not in symtab.name_to_idx:
+                    symtab.add_force(it_val)
+            elif it_val not in _shared_args and it_type == "STRING":
+                if merge_top_level or str(it_val) not in symtab.name_to_idx:
+                    symtab.add_string(str(it_val), force=merge_top_level)
     # 共享参数最后统一注册（CAD 多函数布局：体符号 → 非共享参数 → 共享参数）
     for _t, _v in [(t, v) for _bi in range(len(_file_args)) for t, v in _file_args[_bi]]:
         if _v in _shared_args:
@@ -638,7 +710,8 @@ def link_fas(input_paths: List[str], output_path: str, verbose: bool = False,
         _merged_module_map = build_module_gvar_map(_pre_sec1)
     except Exception:
         _merged_module_map = {}
-    _pre_nsyms = len(symtab.entries)
+    _module_reg_width = len(global_func_catalog) + (_top_symbol_count if merge_top_level else 0)
+    _pre_nsyms = max(1, len(symtab.entries) - _module_reg_width + 1)
     from core.fas_core import build_mvar_tables
     try:
         _, _pre_fg = build_mvar_tables(_pre_sec1, _pre_nsyms)
@@ -648,6 +721,16 @@ def link_fas(input_paths: List[str], output_path: str, verbose: bool = False,
     for _i, _v in enumerate(_pre_fg):
         if isinstance(_v, tuple) and len(_v) == 2 and _v[0] in ("SYMBOL", "STRING"):
             _pre_gvar.setdefault(str(_v[1]), _i)
+    # Symbols stored in the function table module_id slot (var_pos+st_init,
+    # outside the booleans list) are addressed as gvar slot-1 too.
+    try:
+        from core.fas_core import build_module_id_slots as _bmid_pre
+
+        for _mslot, _mval in _bmid_pre(_pre_sec1, _pre_nsyms).items():
+            if isinstance(_mval, tuple) and len(_mval) == 2 and _mval[0] in ("SYMBOL", "STRING"):
+                _pre_gvar.setdefault(str(_mval[1]), _mslot)
+    except Exception:
+        pass
     # 合并 symbol_slots（资源注册顺序）：参数绑定/读取槽在 gvar 表外时
     # 用符号槽 - 1（CAD 实测）。从初步资源段解析符号注册顺序。
     _pre_slot: Dict[str, int] = {}
@@ -662,7 +745,7 @@ def link_fas(input_paths: List[str], output_path: str, verbose: bool = False,
     # ── Patch bytecode ──
     merged_code = bytearray()
     disassembler = Disassembler()
-    merged_nsyms = len(symtab.entries) - len(global_func_catalog) + 1
+    merged_nsyms = max(1, len(symtab.entries) - _module_reg_width + 1)
 
     for file_idx, fas in enumerate(parsed):
         # 全重复文件（所有函数均非首次定义）跳过：字节码不合并，
@@ -719,20 +802,41 @@ def link_fas(input_paths: List[str], output_path: str, verbose: bool = False,
         in_param_bind = False
         cur_arg_rev = 0       # 当前参数在声明逆序中的索引（argc-1 递减）
 
-        def _param_slot(idx, arg_rev):
+        _file_gen = None
+        if merge_top_level:
+            try:
+                from decompiler.fas4_decompiler import LispGenerator as _LG
+
+                _file_gen = _LG(fas)
+            except Exception:
+                _file_gen = None
+
+        def _file_symbol(idx):
+            if _file_gen is not None:
+                try:
+                    item = _file_gen._gvar_item(idx)
+                    if isinstance(item, tuple) and len(item) == 2 and item[0] in ("SYMBOL", "STRING"):
+                        return str(item[1])
+                except Exception:
+                    pass
+            return sym_by_idx.get(idx)
+
+        def _param_slot(idx, arg_rev, sym=None):
             """文件侧参数槽 idx → 合并后操作数。
 
             参数绑定 PUSH_G 操作数：单函数文件 = 符号槽，多函数文件 = 符号槽-1
             （CAD 实测：foo 参数 X 符号槽 4 → 操作数 3）。从文件 symbol_slots
             反查符号名，再映射到合并 gvar 槽-1（表内）或 nsyms-1-arg_rev（表外）。
             """
-            multi = len(_extract_functions(fas)) > 1
-            file_slot = idx + 1 if multi else idx
-            sym = None
-            if 0 <= file_slot < len(fas.symbol_slots):
-                s = fas.symbol_slots[file_slot]
-                if isinstance(s, tuple) and len(s) == 2 and s[0] in ("SYMBOL", "STRING"):
-                    sym = str(s[1])
+            if sym is None and merge_top_level:
+                sym = _file_symbol(idx)
+            if sym is None:
+                multi = len(_extract_functions(fas)) > 1
+                file_slot = idx + 1 if multi else idx
+                if 0 <= file_slot < len(fas.symbol_slots):
+                    s = fas.symbol_slots[file_slot]
+                    if isinstance(s, tuple) and len(s) == 2 and s[0] in ("SYMBOL", "STRING"):
+                        sym = str(s[1])
             if sym is None:
                 sym = sym_by_idx.get(idx)
             if sym is not None and sym in _pre_gvar:
@@ -757,7 +861,7 @@ def link_fas(input_paths: List[str], output_path: str, verbose: bool = False,
                 # 递增）用 nsyms - 1 - arg_rev。CAD 实测：add 参数 A（第一个）
                 # 绑定 nsyms-1、B（第二个）nsyms-2。
                 idx = inst.operands[0]
-                new_idx = _param_slot(idx, cur_arg_rev)
+                new_idx = _param_slot(idx, cur_arg_rev, sym=_file_symbol(idx) if merge_top_level else None)
                 cur_arg_rev += 1
                 bc = bytes([0x09, new_idx & 0xFF, (new_idx >> 8) & 0xFF])
             elif short_subr and inst.op_name == "INIT_ARGS":
@@ -772,7 +876,7 @@ def link_fas(input_paths: List[str], output_path: str, verbose: bool = False,
                 idx = inst.operands[0]
                 if fas.nsyms - cur_argc <= idx < fas.nsyms:
                     arg_rev = fas.nsyms - 1 - idx  # 参数逆序索引（读槽从高到低）
-                    new_idx = _param_slot(idx, arg_rev)
+                    new_idx = _param_slot(idx, arg_rev, sym=_file_symbol(idx) if merge_top_level else None)
                     bc = bytes([0x03, new_idx & 0xFF, (new_idx >> 8) & 0xFF])
                 else:
                     skip_single = False
@@ -786,7 +890,39 @@ def link_fas(input_paths: List[str], output_path: str, verbose: bool = False,
                 # 单字节 PUSH_VALUE[0]（调用后清理）同样原样保留。
                 skip_defun = short_subr and inst.op_name == "DEFUN"
                 skip_single = short_subr and inst.op_name == "PUSH_VALUE" and inst.size == 1
-                if _needs_symbol_patch(inst.op_name) and not skip_defun and not skip_single:
+                if (
+                    merge_top_level
+                    and inst.op_name in _FUNC_REF_INSTS
+                    and len(inst.operands) >= 2
+                ):
+                    _sym_name = _file_symbol(inst.operands[1])
+                    if _sym_name is not None and _sym_name in _pre_gvar:
+                        _new_idx = _pre_gvar[_sym_name] - 1
+                        _ops = [int(inst.operands[0]), _new_idx]
+                        if len(inst.operands) > 2:
+                            _ops.append(int(inst.operands[2]))
+                        bc = _encode_with_opcode(
+                            inst.opcode, inst.op_name, _ops,
+                            short_subr=(short_subr and inst.size == 3),
+                        )
+                    else:
+                        new_ops = _patch_operands(inst, sm, sm_slot)
+                        bc = _encode_with_opcode(inst.opcode, inst.op_name, new_ops, short_subr=short_subr)
+                elif (
+                    merge_top_level
+                    and inst.op_name in _SYM_REF_INSTS
+                    and inst.operands
+                    and inst.size == 3
+                    and not skip_single
+                ):
+                    _sym_name = _file_symbol(inst.operands[0])
+                    if _sym_name is not None and _sym_name in _pre_gvar:
+                        _new_idx = _pre_gvar[_sym_name] - 1
+                        bc = bytes([inst.opcode, _new_idx & 0xFF, (_new_idx >> 8) & 0xFF])
+                    else:
+                        new_ops = _patch_operands(inst, sm, sm_slot)
+                        bc = _encode_with_opcode(inst.opcode, inst.op_name, new_ops, short_subr=short_subr)
+                elif _needs_symbol_patch(inst.op_name) and not skip_defun and not skip_single:
                     new_ops = _patch_operands(inst, sm, sm_slot)
                     bc = _encode_with_opcode(inst.opcode, inst.op_name, new_ops, short_subr=short_subr)
                 else:
@@ -847,7 +983,10 @@ def link_fas(input_paths: List[str], output_path: str, verbose: bool = False,
         merged_top += _remap_module_top(
             _top, _top_insts, _file_map, _merged_module_map
         )
-        merged_top += _balance_bytes(_top_insts)
+        # Control-flow blocks (if/while/cond/let) already compile stack-balanced
+        # statements; linear stack accounting across branches is not meaningful.
+        if not any(inst.op_name in _CONTROL_FLOW_OPS for inst, _off in _top_insts):
+            merged_top += _balance_bytes(_top_insts)
 
     if _top_detected and not merge_top_level:
         _warn(
@@ -865,7 +1004,7 @@ def link_fas(input_paths: List[str], output_path: str, verbose: bool = False,
     else:
         module_code = build_module_code(len(func_offsets))
     resource = ResourceBuilder(symtab, encoding=encoding)
-    nsyms = len(symtab.entries) - len(func_offsets) + 1
+    nsyms = max(1, len(symtab.entries) - len(func_offsets) - (_top_symbol_count if merge_top_level else 0) + 1)
     seg1 = resource.build(func_offsets, module_code=module_code,
                           total_size=len(seg0) + 1, stub_format=True,
                           top_level_count=_top_symbol_count)

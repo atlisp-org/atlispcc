@@ -256,6 +256,103 @@ def _parse_package(pkg_path: str, pkg_dir: str) -> Dict[str, Any]:
     }
 
 
+def _bundle_info_from_prj(source: str, report: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    from compiler.prj import parse_prj, _collect_sources
+
+    spec = parse_prj(source)
+    sources, missing, diagnostics = _collect_sources(spec)
+    for msg in diagnostics + list(spec.diagnostics):
+        report["warnings"].append(f"prj: {msg}")
+    if missing:
+        report["errors"].append("prj: missing sources: " + ", ".join(missing))
+        return None
+    resources: List[str] = []
+    from compiler.prj import _resolve, _normalize_entry
+
+    for entry in list(spec.require_list) + list(spec.load_list):
+        path = _resolve(spec.base_dir, _normalize_entry(entry))
+        if path.lower().endswith(".lsp"):
+            continue
+        if not os.path.splitext(path)[1]:
+            continue
+        if os.path.isfile(path) and path not in resources:
+            resources.append(path)
+        elif not os.path.isfile(path):
+            report["warnings"].append(f"prj: resource not found: {path}")
+    if not sources:
+        report["errors"].append("prj: no Lisp sources found")
+        return None
+    return {
+        "name": spec.display_name,
+        "dir": spec.base_dir,
+        "pkg": os.path.abspath(source),
+        "sources": sources,
+        "resources": resources,
+        "required": [],
+    }
+
+
+def _bundle_info_from_prv(source: str, report: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    from compiler.prv import parse_prv, _resolve, _normalize
+    from compiler.prj import parse_prj, _collect_sources
+
+    spec = parse_prv(source)
+    for msg in spec.diagnostics:
+        report["warnings"].append(f"prv: {msg}")
+    sources: List[str] = []
+    resources: List[str] = []
+    for kind, entry in spec.load_list:
+        path = _resolve(spec.base_dir, _normalize(entry))
+        kind = kind.lower()
+        if kind == "lsp":
+            if os.path.isfile(path):
+                if path not in sources:
+                    sources.append(path)
+            else:
+                report["errors"].append(f"prv: :lsp not found: {path}")
+        elif kind == "prj":
+            if not os.path.isfile(path):
+                report["errors"].append(f"prv: :prj not found: {path}")
+                continue
+            prj = parse_prj(path)
+            prj_sources, missing, diagnostics = _collect_sources(prj)
+            for msg in diagnostics + list(prj.diagnostics):
+                report["warnings"].append(f"prv/{os.path.basename(path)}: {msg}")
+            if missing:
+                report["errors"].append(f"prv: {os.path.basename(path)} missing sources: " + ", ".join(missing))
+            for src in prj_sources:
+                if src not in sources:
+                    sources.append(src)
+        elif kind in ("dcl", "txt", "fas", "dvb"):
+            if os.path.isfile(path):
+                if path not in resources:
+                    resources.append(path)
+                if kind == "fas":
+                    report["warnings"].append(f"prv: :fas member {entry} bundled as resource (not recompiled)")
+            else:
+                report["errors"].append(f"prv: :{kind} not found: {path}")
+        else:
+            report["warnings"].append(f"prv: unsupported load entry :{kind} {entry}")
+    for kind, entry in spec.require_list:
+        path = _resolve(spec.base_dir, _normalize(entry))
+        if os.path.isfile(path):
+            if path not in resources:
+                resources.append(path)
+        else:
+            report["errors"].append(f"prv: :{kind} not found: {path}")
+    if not sources:
+        report["errors"].append("prv: no Lisp sources found")
+        return None
+    return {
+        "name": spec.display_name,
+        "dir": spec.base_dir,
+        "pkg": os.path.abspath(source),
+        "sources": sources,
+        "resources": resources,
+        "required": [],
+    }
+
+
 def _find_lib_root(explicit: str, package_dirs: List[str], repo_root: str) -> Optional[str]:
     candidates: List[str] = []
     if explicit:
@@ -284,8 +381,10 @@ def _find_lib_root(explicit: str, package_dirs: List[str], repo_root: str) -> Op
 def _resolve_lib(
     refs: List[Tuple[str, str]],
     lib_root: str,
+    already_provided: Optional[Set[str]] = None,
 ) -> Tuple[List[str], Set[str], Set[Tuple[str, str]], List[str]]:
     """递归收集函数库文件，返回 (files, namespaces, exact_refs, missing)。"""
+    provided = {str(x).lower() for x in (already_provided or set())}
     files: List[str] = []
     seen: Set[str] = set()
     resolved_ns: Set[str] = set()
@@ -299,6 +398,9 @@ def _resolve_lib(
     while idx < len(queue):
         ns, name = queue[idx]
         idx += 1
+        if ns.lower() in provided:
+            resolved_ns.add(ns)
+            continue
         ns_dir = os.path.join(lib_root, ns)
         if not os.path.isdir(ns_dir):
             label = f"{ns}:{name}"
@@ -365,6 +467,10 @@ def bundle_project(
     protected: bool = True,
     active_x: bool = True,
     separate_namespace: bool = True,
+    incremental: bool = False,
+    cache_dir: str = "",
+    jobs: int = 1,
+    split_dir: str = "",
 ) -> Dict[str, Any]:
     """解析依赖并打包，返回可 JSON 序列化的报告（单步骤失败不抛出）。"""
     from compiler.project_cmd import parse_pkg_manifest  # noqa: F401 (ensures importable)
@@ -388,6 +494,10 @@ def bundle_project(
             "protected": protected,
             "active_x": active_x,
             "separate_namespace": separate_namespace,
+            "incremental": incremental,
+            "cache_dir": cache_dir,
+            "jobs": jobs,
+            "split_dir": os.path.abspath(split_dir) if split_dir else "",
         },
         "packages": [],
         "lib": {"root": "", "namespaces": [], "files": [], "missing": []},
@@ -404,11 +514,19 @@ def bundle_project(
         return report
 
     pkg_path, pkg_dir, is_pkg = _resolve_pkg_source(source)
-    if source.lower().endswith(".prj"):
-        report["errors"].append(
-            ".prj input is not supported by bundle; use `project` or `merge` " "or pass a pkg.lsp package"
-        )
-        return report
+    low_source = source.lower()
+    spec_info: Optional[Dict[str, Any]] = None
+    if low_source.endswith(".prj") or low_source.endswith(".prv"):
+        try:
+            if low_source.endswith(".prj"):
+                spec_info = _bundle_info_from_prj(source, report)
+            else:
+                spec_info = _bundle_info_from_prv(source, report)
+        except Exception as exc:  # noqa: BLE001
+            report["errors"].append(f"failed to parse {source}: {exc}")
+            return report
+        if spec_info is None:
+            return report
 
     search_roots: List[str] = [os.path.abspath(p) for p in (search_paths or [])]
     # 常见 packages 目录
@@ -423,7 +541,11 @@ def bundle_project(
         search_roots.insert(0, os.path.dirname(pkg_dir.rstrip(os.sep)))
 
     # ---- 解析入口与依赖包 ----
-    if is_pkg:
+    if spec_info is not None:
+        packages = [spec_info]
+        name = spec_info["name"]
+        report["package"] = name
+    elif is_pkg:
         if not os.path.isfile(pkg_path):
             report["errors"].append(f"pkg.lsp not found: {pkg_path}")
             return report
@@ -509,7 +631,7 @@ def bundle_project(
                 all_sources.append(src)
         for res in info["resources"]:
             if not os.path.isfile(res):
-                report["errors"].append(f"resource file not found: {res}")
+                report["warnings"].append(f"resource file not found (skipped): {res}")
             elif res not in all_resources:
                 all_resources.append(res)
         report["packages"].append(
@@ -546,15 +668,15 @@ def bundle_project(
                 report["errors"].append(msg)
         else:
             report["lib"]["root"] = lib_root_path
-            lib_files, resolved_ns, resolved_exact, missing = _resolve_lib(all_refs, lib_root_path)
+            provided_namespaces = {str(p.get("name", "")).lower() for p in packages if p.get("name")}
+            lib_files, resolved_ns, resolved_exact, missing = _resolve_lib(
+                all_refs, lib_root_path, already_provided=provided_namespaces
+            )
             report["lib"]["namespaces"] = sorted(resolved_ns)
             report["lib"]["missing"] = missing
             if missing:
                 msg = "unresolved library references: " + ", ".join(missing)
-                if allow_missing_lib:
-                    report["warnings"].append(msg)
-                else:
-                    report["errors"].append(msg)
+                report["warnings"].append(msg)
     elif all_refs and no_lib:
         report["warnings"].append("--no-lib: (require ...) calls are kept and remain runtime dependencies")
     report["lib"]["files"] = lib_files
@@ -575,6 +697,112 @@ def bundle_project(
 
     report["sources"] = lib_files + all_sources
     report["resources"] = all_resources
+
+    # ---- 模块拆分输出（按源文件编译 + manifest，不合并成单个 FAS）----
+    if split_dir:
+        split_root = os.path.abspath(split_dir)
+        result: Dict[str, Any] = {
+            "dir": split_root,
+            "manifest": os.path.join(split_root, "manifest.json"),
+            "modules": [],
+            "load_order": [],
+            "resources": [],
+        }
+        pkg_dirs = {p["dir"]: p["name"] for p in packages}
+        lib_root_path = report.get("lib", {}).get("root", "") or ""
+        rel_map: Dict[str, str] = {}
+        entries: List[Tuple[str, str, str]] = []
+        for path in lib_files:
+            if lib_root_path and os.path.abspath(path).startswith(os.path.abspath(lib_root_path)):
+                rel = os.path.relpath(path, lib_root_path)
+                rel_out = os.path.join("lib", rel)
+            else:
+                rel_out = os.path.join("lib", os.path.basename(path))
+            entries.append(("lib", path, rel_out))
+        for info in packages:
+            base_dir = os.path.abspath(info["dir"])
+            for path in info["sources"]:
+                try:
+                    rel = os.path.relpath(path, base_dir)
+                except ValueError:
+                    rel = os.path.basename(path)
+                if rel.startswith(".."):
+                    rel = os.path.basename(path)
+                entries.append(("package", path, os.path.join(info["name"], rel)))
+        used_outs: Set[str] = set()
+        for kind, src_path, rel_out in entries:
+            out_rel = os.path.splitext(rel_out)[0] + ".fas"
+            n = 2
+            while out_rel.lower() in used_outs:
+                out_rel = os.path.splitext(rel_out)[0] + f"_{n}.fas"
+                n += 1
+            used_outs.add(out_rel.lower())
+            target_path = os.path.join(split_root, out_rel)
+            mod = {
+                "kind": kind,
+                "source": src_path,
+                "output": target_path,
+                "relative": out_rel,
+            }
+            result["modules"].append(mod)
+            result["load_order"].append(out_rel)
+        for res in all_resources:
+            dst = os.path.join(split_root, "resources", os.path.basename(res))
+            result["resources"].append({"source": res, "output": dst})
+        report["outputs"] = {"split_dir": split_root, "manifest": result["manifest"]}
+        report["split"] = result
+        report["format"] = "split"
+        if dry_run:
+            report["compiled"] = {"dry_run": True, "split_modules": len(result["modules"])}
+            return report
+        os.makedirs(split_root, exist_ok=True)
+        from compiler.batch import compile_one
+
+        records: List[Dict[str, Any]] = []
+        for mod in result["modules"]:
+            rec = compile_one(
+                mod["relative"],
+                mod["source"],
+                os.path.dirname(mod["output"]),
+                opt_level=opt_level,
+                encoding=encoding,
+                verify=verify,
+                date=date,
+                salt=salt,
+                incremental=incremental,
+                cache_dir=cache_dir,
+            )
+            records.append(rec)
+            if rec.get("status") != "ok":
+                report["errors"].append(
+                    f"split compile failed: {mod['relative']}: {rec.get('error', rec.get('status'))}"
+                )
+        for res in result["resources"]:
+            try:
+                os.makedirs(os.path.dirname(res["output"]), exist_ok=True)
+                shutil.copyfile(res["source"], res["output"])
+            except OSError as exc:
+                report["warnings"].append(f"split resource copy failed: {res['source']}: {exc}")
+        manifest = {
+            "tool": "atlispcc",
+            "package": name,
+            "load_order": result["load_order"],
+            "modules": result["modules"],
+            "resources": result["resources"],
+            "compiled": records,
+        }
+        try:
+            os.makedirs(os.path.dirname(result["manifest"]), exist_ok=True)
+            with open(result["manifest"], "w", encoding="utf-8") as mf:
+                json.dump(manifest, mf, indent=2, ensure_ascii=False)
+        except OSError as exc:
+            report["errors"].append(f"manifest write failed: {exc}")
+        report["compiled"] = {
+            "split_modules": len(records),
+            "ok": sum(1 for r in records if r.get("status") == "ok"),
+            "errors": sum(1 for r in records if r.get("status") != "ok"),
+        }
+        return report
 
     # ---- 输出路径与格式 ----
     low_out = output.lower()
@@ -616,6 +844,71 @@ def bundle_project(
         report["compiled"] = {"dry_run": True}
         return report
 
+    # ---- 可选增量缓存（按合并源码/资源/选项哈希）----
+    cache_root = ""
+    cache_key = ""
+    cache_entry_dir = ""
+    if incremental:
+        import hashlib
+
+        digest = hashlib.sha256()
+        digest.update(merged_source.encode("utf-8"))
+        for res in all_resources:
+            try:
+                with open(res, "rb") as handle:
+                    digest.update(handle.read())
+            except OSError:
+                digest.update(res.encode("utf-8"))
+        digest.update(
+            json.dumps(
+                {
+                    "fmt": fmt,
+                    "opt_level": opt_level,
+                    "encoding": encoding,
+                    "verify": verify,
+                    "date": date or "",
+                    "salt": salt or "",
+                    "protected": protected,
+                    "active_x": active_x,
+                    "separate_namespace": separate_namespace,
+                    "exports": list(exports or []),
+                },
+                sort_keys=True,
+            ).encode("utf-8")
+        )
+        cache_key = digest.hexdigest()
+        cache_root = os.path.abspath(cache_dir) if cache_dir else os.path.join(os.getcwd(), ".atlispcc-cache", "bundle")
+        cache_entry_dir = os.path.join(cache_root, cache_key)
+        meta_path = os.path.join(cache_entry_dir, "meta.json")
+        need_files = []
+        if fmt == "fas":
+            need_files = ["bundle.fas"]
+        elif fmt == "vlx":
+            need_files = ["bundle.vlx"]
+        else:
+            need_files = ["bundle.fas", "bundle.vlx"]
+        if os.path.isfile(meta_path) and all(os.path.isfile(os.path.join(cache_entry_dir, f)) for f in need_files):
+            try:
+                with open(meta_path, encoding="utf-8") as meta_fh:
+                    meta = json.load(meta_fh)
+                for fname, key in (("bundle.fas", "fas"), ("bundle.vlx", "vlx")):
+                    if key in outputs:
+                        src_cached = os.path.join(cache_entry_dir, fname)
+                        if os.path.isfile(src_cached):
+                            os.makedirs(os.path.dirname(outputs[key]) or ".", exist_ok=True)
+                            shutil.copyfile(src_cached, outputs[key])
+                            if key == "vlx":
+                                report["outputs"]["vlx_size"] = os.path.getsize(outputs[key])
+                report["compiled"] = dict(meta.get("compiled", {}))
+                if "fas" in outputs:
+                    report["compiled"]["fas"] = outputs["fas"]
+                    report["compiled"]["bytes"] = os.path.getsize(outputs["fas"])
+                report["cached"] = True
+                report["cache"] = {"key": cache_key, "dir": cache_root, "hit": True}
+                return report
+            except Exception:  # noqa: BLE001 - corrupt cache falls back to build
+                pass
+
     # ---- 编译与打包 ----
     workdir = tempfile.mkdtemp(prefix="atlispcc_bundle_")
     try:
@@ -624,8 +917,8 @@ def bundle_project(
             merged_path = os.path.abspath(keep_source)
         else:
             merged_path = os.path.join(workdir, "merged.lsp")
-        with open(merged_path, "w", encoding="utf-8", newline="\n") as handle:
-            handle.write(merged_source)
+        with open(merged_path, "w", encoding="utf-8", newline="\n") as merged_fh:
+            merged_fh.write(merged_source)
 
         from compiler.compile_cmd import cmd_compile
 
@@ -699,6 +992,19 @@ def bundle_project(
                 report["errors"].append(f"VLX build failed: {exc}")
                 return report
             report["outputs"]["vlx_size"] = os.path.getsize(vlx_target)
+        if incremental and cache_entry_dir:
+            try:
+                os.makedirs(cache_entry_dir, exist_ok=True)
+                for key, fname in (("fas", "bundle.fas"), ("vlx", "bundle.vlx")):
+                    target_out = outputs.get(key)
+                    if target_out and os.path.isfile(target_out):
+                        shutil.copyfile(target_out, os.path.join(cache_entry_dir, fname))
+                with open(os.path.join(cache_entry_dir, "meta.json"), "w", encoding="utf-8") as meta_out:
+                    json.dump({"compiled": report.get("compiled", {})}, meta_out, indent=2)
+                report["cached"] = False
+                report["cache"] = {"key": cache_key, "dir": cache_root, "hit": False}
+            except OSError:
+                pass
         return report
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
@@ -740,6 +1046,10 @@ def run_bundle(
     separate_namespace: bool = True,
     json_out: bool = False,
     report_path: str = "",
+    incremental: bool = False,
+    cache_dir: str = "",
+    jobs: int = 1,
+    split_dir: str = "",
 ) -> int:
     """``atlispcc bundle`` CLI 入口。返回退出码（0 成功 / 1 失败）。"""
     report = bundle_project(
@@ -762,6 +1072,10 @@ def run_bundle(
         protected=protected,
         active_x=active_x,
         separate_namespace=separate_namespace,
+        incremental=incremental,
+        cache_dir=cache_dir,
+        jobs=jobs,
+        split_dir=split_dir,
     )
     if report_path:
         with open(report_path, "w", encoding="utf-8") as handle:

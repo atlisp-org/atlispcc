@@ -232,22 +232,26 @@ def _fmt_inst(
 
 def disassemble_fas(fas_path: str) -> str:
     """Disassemble a FAS4 file into .lasm text format."""
-    from decompiler.fas4_decompiler import Fas4Parser, Disassembler, ControlFlowAnalyzer, is_compact_stub, extract_stub_function_names
+    from decompiler.fas4_decompiler import (
+        Fas4Parser,
+        Disassembler,
+        ControlFlowAnalyzer,
+        is_compact_stub,
+        extract_stub_function_names,
+    )
 
     parser = Fas4Parser()
     fas = parser.parse(fas_path)
     compact, detected = _detect_compact(fas)
     # 大文件（nsyms>256）紧凑 stub 用宽格式 USUBR/FUNC（5/6 字节），
     # 须以 short_subr=False 解析；小文件用 3 字节短格式。
-    wide = compact and getattr(fas, "nsyms", 0) > 256
+    wide = compact and (getattr(fas, "nsyms", 0) > 256 or len(getattr(fas, "symbol_slots", []) or []) > 256)
     short_subr = not wide
     instructions = detected.get(short_subr)
     if instructions is None:
         disasm = Disassembler(short_subr=short_subr)
-        instructions = disasm.disassemble(fas.bytecode, fas.nsyms,
-                                          sym_count=len(fas.symbol_slots) if compact else None)
-    cfa = ControlFlowAnalyzer(instructions, fas.function_catalog,
-                              function_names=extract_stub_function_names(fas))
+        instructions = disasm.disassemble(fas.bytecode, fas.nsyms, sym_count=len(fas.symbol_slots) if compact else None)
+    cfa = ControlFlowAnalyzer(instructions, fas.function_catalog, function_names=extract_stub_function_names(fas))
     functions = cfa.find_functions()
 
     lines: List[str] = []
@@ -291,8 +295,9 @@ def disassemble_fas(fas_path: str) -> str:
         fname = func.name if func.name and func.name != "c:init" else "__init__"
         lines.append(f".function {fname}, {func.sym_idx}")
         for inst in func.instructions:
-            lines.append(_fmt_inst(inst, symbols, sym_types, compact=compact,
-                                   bytecode=fas.bytecode, symbol_counts=symbol_counts))
+            lines.append(
+                _fmt_inst(inst, symbols, sym_types, compact=compact, bytecode=fas.bytecode, symbol_counts=symbol_counts)
+            )
         lines.append(".end_function")
         lines.append("")
 
@@ -384,10 +389,8 @@ def assemble_lasm(lasm_text: str, output_path: str, date=None, salt=None) -> str
 
     fmt = fmt_dir if fmt_dir in ("compact", "selfcontained") else _detect_format(functions)
     if fmt == "compact":
-        return _assemble_compact(output_path, symbols_list, symbol_types, functions,
-                                 nsyms_dir, date=date, salt=salt)
-    return _assemble_selfcontained(output_path, symbols_list, symbol_types, functions,
-                                   nsyms_dir, date=date, salt=salt)
+        return _assemble_compact(output_path, symbols_list, symbol_types, functions, nsyms_dir, date=date, salt=salt)
+    return _assemble_selfcontained(output_path, symbols_list, symbol_types, functions, nsyms_dir, date=date, salt=salt)
 
 
 def assemble_lasm_zelx(lasm_text: str, output_path: str) -> str:
@@ -439,11 +442,15 @@ def _register_slot(symtab: SymbolTable, typ: str, display: str) -> int:
     return symtab.get_or_add(val)
 
 
-def _assemble_selfcontained(output_path: str, symbols_list: List[str],
-                            symbol_types: List[str],
-                            functions: List[Tuple[str, int, List[str]]],
-                            nsyms_dir: Optional[int] = None,
-                            date=None, salt=None) -> str:
+def _assemble_selfcontained(
+    output_path: str,
+    symbols_list: List[str],
+    symbol_types: List[str],
+    functions: List[Tuple[str, int, List[str]]],
+    nsyms_dir: Optional[int] = None,
+    date=None,
+    salt=None,
+) -> str:
     """自包含格式汇编：符号表直接编址，total_size = len(seg0_payload)。"""
     symtab = SymbolTable()
     for i, sym in enumerate(symbols_list):
@@ -499,9 +506,15 @@ def _assemble_selfcontained(output_path: str, symbols_list: List[str],
     return output_path
 
 
-def _assemble_compact(output_path: str, symbols_list: List[str], symbol_types: List[str],
-                      functions: List[Tuple[str, int, List[str]]],
-                      nsyms_dir: Optional[int], date=None, salt=None) -> str:
+def _assemble_compact(
+    output_path: str,
+    symbols_list: List[str],
+    symbol_types: List[str],
+    functions: List[Tuple[str, int, List[str]]],
+    nsyms_dir: Optional[int],
+    date=None,
+    salt=None,
+) -> str:
     """紧凑 stub 汇编：与 CAD 编译器一致的符号槽/加密/stub 布局。
 
     - 符号按资源注册顺序（symbol_slots）编址，entries = 全部槽 - 末尾函数注册名
@@ -517,8 +530,8 @@ def _assemble_compact(output_path: str, symbols_list: List[str], symbol_types: L
         fas_nsyms = nsyms_dir
     else:
         fas_nsyms = len(entries) - n_func + 1
-    # 大文件（nsyms>256）紧凑 stub 用宽格式 USUBR/FUNC（5/6 字节）
-    wide = fas_nsyms > 256
+    # 大文件（nsyms 或符号槽总数 >256）紧凑 stub 用宽格式 USUBR/FUNC（5/6 字节）
+    wide = fas_nsyms > 256 or len(entries) > 256
 
     symtab = SymbolTable()
     for i, sym in enumerate(entries):
@@ -551,17 +564,20 @@ def _assemble_compact(output_path: str, symbols_list: List[str], symbol_types: L
     # === Build CAD stub seg1 and write ===
     module_code = build_module_code(n_func, nsyms=fas_nsyms)
     resource = ResourceBuilder(symtab)
-    seg1 = resource.build(func_offsets, module_code=module_code,
-                          total_size=len(seg0) + 1, stub_format=True,
-                          top_level_count=top_level_count)
+    seg1 = resource.build(
+        func_offsets,
+        module_code=module_code,
+        total_size=len(seg0) + 1,
+        stub_format=True,
+        top_level_count=top_level_count,
+    )
     sec2_items = count_resource_records(seg1)
     min_items = fas_nsyms - 1 if n_func > 1 else fas_nsyms
     if sec2_items < min_items:
         sec2_items = min_items
 
     writer = FasWriter(symtab, date=date, salt=salt)
-    writer.write(output_path, bytes(seg0), seg1, sec2_items=sec2_items,
-                 nsyms=fas_nsyms, compact=True)
+    writer.write(output_path, bytes(seg0), seg1, sec2_items=sec2_items, nsyms=fas_nsyms, compact=True)
     return output_path
 
 
@@ -634,7 +650,9 @@ def _split_ops(text: str) -> List[str]:
     return [p.strip() for p in result]
 
 
-def _asm_instr(line: str, symtab: SymbolTable, symbols: List[str], compact: bool = False, wide: bool = False) -> Optional[bytes]:
+def _asm_instr(
+    line: str, symtab: SymbolTable, symbols: List[str], compact: bool = False, wide: bool = False
+) -> Optional[bytes]:
     """Parse one assembly instruction line and encode to bytes.
 
     ``compact`` 为紧凑 stub 格式时使用 CAD 编码：
@@ -665,9 +683,7 @@ def _asm_instr(line: str, symtab: SymbolTable, symbols: List[str], compact: bool
         if mnemonic in ("DEFUN", "DEFUN_ALT") and len(operands) == 4:
             # 紧凑 stub DEFUN 头为 argc 编码 `14 <argc>x3 <mode>`：
             # 4 个操作数直接作为原始字节写回（DEFUN 1, 1, 1, 0）。
-            return bytes([0x14 if mnemonic == "DEFUN" else 0x15]) + bytes(
-                int(o) & 0xFF for o in operands
-            )
+            return bytes([0x14 if mnemonic == "DEFUN" else 0x15]) + bytes(int(o) & 0xFF for o in operands)
         if mnemonic == "USUBR" and operands:
             if wide:
                 # 大文件宽格式：`35 <argc> <idx16> <flags=3>`
@@ -712,7 +728,7 @@ def _parse_ops(text: str, symtab: SymbolTable) -> List:
                     break
             else:
                 raise ValueError(f"Cannot resolve string operand: {val}")
-        elif p.lstrip('-').isdigit():
+        elif p.lstrip("-").isdigit():
             # 纯整数操作数（DEFUN argc 编码、INIT_ARGS 等）优先解析为整数，
             # 避免与符号表中纯数字名的槽索引冲突。
             result.append(int(p))

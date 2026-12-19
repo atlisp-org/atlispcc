@@ -16,6 +16,7 @@
 
 验证不修改任何字节；发现问题返回 (ok: bool, issues: list[str])。
 """
+
 from typing import List, Optional, Tuple
 
 from decompiler.fas4_decompiler import Disassembler
@@ -61,8 +62,25 @@ def verify_fas(
     """
     issues: List[str] = []
     warnings: List[str] = []
-    wide = nsyms > 256
+
+    # 空模块（纯注释/空文件）合法：无字节码也无资源数据
+    if not seg0 and not seg1:
+        return True, []
+
+    # 宽格式判定与 codegen 一致：nsyms > 256 或资源符号槽总数 > 256
+    # （符号槽 >255 时操作数需 16 位，即使函数 gvar 表 nsyms 较小也必须宽格式）
     sym_count = max(nsyms, 1)
+    slot_count = nsyms
+    try:
+        from core.fas_core import parse_resource_stream
+
+        items, _syms, _strs = parse_resource_stream(seg1)
+        slot_count = sum(1 for it in items if isinstance(it, tuple) and it and it[0] in ("SYMBOL", "STRING", "REAL"))
+        sym_count = max(nsyms, slot_count, 1)
+    except Exception:  # noqa: BLE001
+        pass
+    sym_limit = max(nsyms, slot_count)
+    wide = sym_count > 256
 
     try:
         dis = Disassembler(short_subr=not wide)
@@ -75,13 +93,10 @@ def verify_fas(
     total = sum(i.size for i in insts)
     if unk:
         sample = ", ".join(f"@{i.offset:05x} {i.op_name}" for i in unk[:8])
-        issues.append(
-            f"{label}: {len(unk)} UNK opcodes (misparse risk → 0xC0000005): {sample}"
-        )
+        issues.append(f"{label}: {len(unk)} UNK opcodes (misparse risk → 0xC0000005): {sample}")
     if total != len(seg0):
         issues.append(
-            f"{label}: disasm covers {total} bytes but seg0 is {len(seg0)} "
-            f"(leftover {len(seg0) - total} bytes)"
+            f"{label}: disasm covers {total} bytes but seg0 is {len(seg0)} " f"(leftover {len(seg0) - total} bytes)"
         )
 
     # 2) 符号引用越界
@@ -89,18 +104,14 @@ def verify_fas(
         ops = getattr(i, "operands", None) or []
         if i.op_name in SYM_REF_OPS and len(ops) >= 1:
             idx = ops[0]
-            if not 0 <= idx < nsyms:
+            if not 0 <= idx < sym_limit:
                 issues.append(
-                    f"{label}: {i.op_name} @{i.offset:05x} operand {idx} "
-                    f"out of gvar range [0,{nsyms})"
+                    f"{label}: {i.op_name} @{i.offset:05x} operand {idx} " f"out of gvar range [0,{sym_limit})"
                 )
         elif i.op_name in SUBR_OPS and len(ops) >= 2:
             idx = ops[1]
-            if not 0 <= idx < nsyms:
-                issues.append(
-                    f"{label}: {i.op_name} @{i.offset:05x} sym idx {idx} "
-                    f"out of range [0,{nsyms})"
-                )
+            if not 0 <= idx < sym_limit:
+                issues.append(f"{label}: {i.op_name} @{i.offset:05x} sym idx {idx} " f"out of range [0,{sym_limit})")
 
     # 3) 局部变量索引（warning：DEFUN 头 argc 编码不含 `/ 局部变量` 槽，
     #    无法可靠推断帧大小，仅当明显超界时提示）

@@ -190,6 +190,9 @@ def compile_project(
     stop_on_error: bool = False,
     date=None,
     salt=None,
+    incremental: bool = False,
+    cache_dir: str = "",
+    jobs: int = 1,
 ) -> Dict[str, Any]:
     """Compile every Lisp source listed in a package manifest.
 
@@ -206,6 +209,9 @@ def compile_project(
             "encoding": encoding,
             "verify": verify,
             "dry_run": dry_run,
+            "incremental": incremental,
+            "cache_dir": cache_dir,
+            "jobs": jobs,
             "date": date or "",
             "salt": salt or "",
         },
@@ -262,6 +268,8 @@ def compile_project(
             dry_run=dry_run,
             date=date,
             salt=salt,
+            incremental=incremental,
+            cache_dir=cache_dir,
         )
         status = str(record["status"])
         if status == "would-compile":
@@ -285,8 +293,9 @@ def _print_text(report: Dict[str, Any]) -> None:
     for item in report["files"]:
         status = item["status"]
         if status == "ok":
+            tag = "cache" if item.get("cached") else "ok"
             print(
-                f"[ok]      {os.path.basename(item['source'])} -> "
+                f"[{tag:<7}] {os.path.basename(item['source'])} -> "
                 f"{os.path.basename(item['output'])} ({item['bytes']} bytes, "
                 f"{item['elapsed_ms']} ms)"
             )
@@ -305,6 +314,88 @@ def _print_text(report: Dict[str, Any]) -> None:
     print(f"Summary: {s['ok']} ok, {s['error']} error, " f"{s['missing']} missing, {s['skipped']} skipped")
 
 
+def _source_signature(source: str) -> Dict[str, Tuple[float, int]]:
+    """收集 pkg.lsp / 所有 :FILES 源文件的 (mtime, size) 签名，供 watch 变更检测。"""
+    sig: Dict[str, Tuple[float, int]] = {}
+    pkg_path, pkg_dir = _resolve_pkg(source)
+    paths: List[str] = []
+    if os.path.isfile(pkg_path):
+        paths.append(pkg_path)
+        try:
+            manifest = parse_pkg_manifest(_read_text(pkg_path))
+            for entry in manifest["files"]:
+                item = _classify(entry, pkg_dir)
+                if item["kind"] == "source":
+                    paths.append(item["source"])
+        except Exception:  # noqa: BLE001
+            pass
+    else:
+        paths.append(os.path.abspath(source))
+    for path in paths:
+        try:
+            st = os.stat(path)
+            sig[path] = (st.st_mtime, st.st_size)
+        except OSError:
+            sig[path] = (0.0, -1)
+    return sig
+
+
+def watch_project(
+    source: str,
+    outdir: str = "",
+    opt_level: int = 0,
+    encoding: str = "ansi",
+    verify: bool = True,
+    incremental: bool = True,
+    cache_dir: str = "",
+    jobs: int = 1,
+    interval: float = 1.0,
+    max_iterations: Optional[int] = None,
+    stop_event=None,
+    json_out: bool = False,
+    report_path: str = "",
+    date=None,
+    salt=None,
+) -> int:
+    """轮询监听源文件变化并增量编译；KeyboardInterrupt/stop_event 退出。"""
+    import time as _time
+
+    last_sig: Optional[Dict[str, Tuple[float, int]]] = None
+    iteration = 0
+    rc = 0
+    while True:
+        current = _source_signature(source)
+        changed = last_sig is None or current != last_sig
+        if changed:
+            rc = run_project(
+                source,
+                outdir=outdir,
+                opt_level=opt_level,
+                encoding=encoding,
+                verify=verify,
+                dry_run=False,
+                stop_on_error=False,
+                json_out=json_out,
+                report_path=report_path,
+                date=date,
+                salt=salt,
+                incremental=incremental,
+                cache_dir=cache_dir,
+                jobs=jobs,
+            )
+            last_sig = current
+            print(f"[watch] compiled (iteration {iteration + 1})", flush=True)
+        iteration += 1
+        if max_iterations is not None and iteration >= max_iterations:
+            return rc
+        if stop_event is not None and stop_event.is_set():
+            return rc
+        try:
+            _time.sleep(interval)
+        except KeyboardInterrupt:
+            return rc
+
+
 def run_project(
     source: str,
     outdir: str = "",
@@ -317,8 +408,29 @@ def run_project(
     report_path: str = "",
     date=None,
     salt=None,
+    incremental: bool = False,
+    cache_dir: str = "",
+    jobs: int = 1,
+    watch: bool = False,
+    interval: float = 1.0,
 ) -> int:
     """Compile a package and print the report. Returns a shell exit code."""
+    if watch:
+        return watch_project(
+            source,
+            outdir=outdir,
+            opt_level=opt_level,
+            encoding=encoding,
+            verify=verify,
+            incremental=True,
+            cache_dir=cache_dir,
+            jobs=jobs,
+            interval=interval,
+            json_out=json_out,
+            report_path=report_path,
+            date=date,
+            salt=salt,
+        )
     if str(source).lower().endswith(".prj"):
         from compiler.prj import run_prj
 
@@ -345,6 +457,9 @@ def run_project(
         stop_on_error=stop_on_error,
         date=date,
         salt=salt,
+        incremental=incremental,
+        cache_dir=cache_dir,
+        jobs=jobs,
     )
     if report_path:
         with open(report_path, "w", encoding="utf-8") as f:

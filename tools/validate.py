@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any, List, Tuple
 
 
-SYMBOL_RE = re.compile(r'^[\w\-?!*/=<>+:.&@%^]+$')
+SYMBOL_RE = re.compile(r'^[\w\-?!*/=<>+:.&@%^$#]+$')
 NUMBER_RE = re.compile(r'^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$')
 
 
@@ -192,6 +192,10 @@ def validate_ast(forms: List[Node]) -> List[str]:
             return
 
         head = value[0].value if value else None
+        if head in ('quote',):
+            # Quoted data is not executable code; special-form arity checks
+            # do not apply to `'(if)` / `'(while)` literals.
+            return
         if head == 'if' and len(value) < 3:
             errors.append(f'line {node.line}: if has too few forms: {form_text(node)}')
         elif head == 'while' and len(value) < 3:

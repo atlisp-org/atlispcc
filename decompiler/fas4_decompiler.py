@@ -168,7 +168,11 @@ def use_short_subr(bytecode: bytes, nsyms: int, function_catalog: list, sym_coun
     （早期此错位会表现为 OP_1A/OP_1B/OP_38/OP_40/OP_10 等伪指令，
     已从 OPCODES 表移除，现一律归入 UNK_。）
     """
-    return detect_layout_bytes(bytecode, function_catalog) == "compact" and nsyms <= 256
+    return (
+        detect_layout_bytes(bytecode, function_catalog) == "compact"
+        and nsyms <= 256
+        and (sym_count == 0 or sym_count <= 256)
+    )
 
 
 class Fas4Parser:
@@ -615,9 +619,11 @@ class ControlFlowAnalyzer:
     def find_functions(self) -> List[FunctionDef]:
         defun_starts = [idx for idx, inst in enumerate(self.instructions) if inst.op_name == "DEFUN"]
         if defun_starts and len(defun_starts) > 1:
-            # 多函数：优先按 DEFUN 头切分，比 GVar 重建的函数目录更可靠
-            # （紧凑 stub 格式的目录在 GVar 表中不完整）。
-            functions = self._build_from_defun_headers(defun_starts)
+            # 多函数：优先按 DEFUN 头切分，同时识别嵌套 DEFUN（kwote lambda/
+            # 内嵌 defun）：嵌套块从宿主函数中剔除但仍作为独立函数输出，
+            # 宿主函数在嵌套块之后的剩余体保持在同一函数内（避免余体泄漏为
+            # 顶层 c:init_tail 代码）。
+            functions = self._build_from_defun_headers_nested(defun_starts)
         elif self.function_catalog:
             functions = self._build_from_catalog()
         elif defun_starts:
@@ -625,6 +631,88 @@ class ControlFlowAnalyzer:
         else:
             functions = self._build_from_defun_ends()
         self.functions = functions
+        return functions
+
+    def _build_from_defun_headers_nested(self, starts: List[int]) -> List[FunctionDef]:
+        offset_to_idx = {inst.offset: idx for idx, inst in enumerate(self.instructions)}
+        nested_starts: Set[int] = set()
+        nested_ranges: List[Tuple[int, int]] = []
+        n = len(self.instructions)
+        for i in range(n - 1):
+            inst = self.instructions[i]
+            if inst.op_name not in ("JUMP", "JUMP_ALT") or not inst.operands:
+                continue
+            nxt = self.instructions[i + 1]
+            if nxt.op_name not in ("DEFUN", "DEFUN_ALT"):
+                continue
+            target_off = inst.offset + inst.size + int(inst.operands[0])
+            target_idx = offset_to_idx.get(target_off)
+            if target_idx is None:
+                # target just after last instruction
+                if target_off >= (self.instructions[-1].offset + self.instructions[-1].size):
+                    target_idx = n
+            if target_idx is not None and target_idx > i + 1:
+                for j in range(i + 1, target_idx):
+                    if self.instructions[j].op_name in ("DEFUN", "DEFUN_ALT"):
+                        nested_starts.add(j)
+                nested_ranges.append((i + 1, target_idx))
+
+        top_starts = [i for i in starts if i not in nested_starts]
+        if not top_starts:
+            return self._build_from_defun_headers(starts)
+
+        def excluded_for(a: int, b: int) -> Set[int]:
+            out: Set[int] = set()
+            for r_a, r_b in nested_ranges:
+                for j in range(max(a, r_a), min(b, r_b)):
+                    out.add(j)
+            return out
+
+        def make_fd(insts: List[Instruction], start_idx: int, end_idx: int, pos: int) -> FunctionDef:
+            off = insts[0].offset if insts else 0
+            name = self.function_names.get(off) or f"c:fn{pos}"
+            locals_list = self._collect_local_slots(insts)
+            return FunctionDef(name, pos, [], locals_list, start_idx, end_idx, insts)
+
+        raw_defs: List[Tuple[int, FunctionDef]] = []
+        pos = 0
+        for i, start in enumerate(top_starts):
+            end = top_starts[i + 1] if i + 1 < len(top_starts) else n
+            excl = excluded_for(start, end)
+            insts = [self.instructions[j] for j in range(start, end) if j not in excl]
+            if not insts:
+                continue
+            raw_defs.append((start, make_fd(insts, start, end - 1, pos)))
+            pos += 1
+        # nested functions as separate entries (matching END_DEFUN)
+        for start in sorted(nested_starts):
+            depth = 0
+            end_idx = n
+            for j in range(start, n):
+                o = self.instructions[j].op_name
+                if o in ("DEFUN", "DEFUN_ALT"):
+                    depth += 1
+                elif o == "END_DEFUN":
+                    depth -= 1
+                    if depth <= 0:
+                        end_idx = j + 1
+                        break
+            insts = self.instructions[start:end_idx]
+            raw_defs.append((start, make_fd(insts, start, end_idx - 1, pos)))
+            pos += 1
+        raw_defs.sort(key=lambda item: item[0])
+        functions = [fd for _s, fd in raw_defs]
+        # renumber sym_idx in output order
+        for idx, fd in enumerate(functions):
+            fd.sym_idx = idx
+        # prelude before first top-level DEFUN
+        if top_starts and top_starts[0] > 0:
+            prelude = self.instructions[: top_starts[0]]
+            if self._has_meaningful_code(prelude):
+                functions.insert(
+                    0,
+                    FunctionDef("c:init", -1, [], self._collect_local_slots(prelude), 0, top_starts[0] - 1, prelude),
+                )
         return functions
 
     def _build_from_catalog(self) -> List[FunctionDef]:
@@ -788,6 +876,14 @@ def extract_stub_function_names(fas) -> Dict[int, str]:
     SYMBOL <name>, DEFCODE`` 序列把 seg0 偏移绑定到函数名。
     """
     mapping: Dict[int, str] = {}
+    # 优先使用资源流重建的函数目录（function_catalog 名称/offset 精确），
+    # 避免常量区 `INT8 + SYMBOL` 被误判为 DEFCODE（atlisp_u offset0 曾有
+    # 常量 `INFO` 抢占 `CL::STRINGP`）。
+    for _entry in getattr(fas, "function_catalog", None) or []:
+        if isinstance(_entry, (tuple, list)) and len(_entry) >= 2:
+            _name, _off = _entry[0], _entry[1]
+            if _name and isinstance(_off, int) and _off >= 0:
+                mapping.setdefault(int(_off), str(_name))
     items = getattr(fas, "resource_items_with_offsets", None)
     if not items:
         return mapping
@@ -1023,6 +1119,18 @@ class LispGenerator:
 
         for x in self.gvar_table:
             _collect(x)
+        try:
+            mid_slots = self._stub_module_id_slots()
+        except Exception:
+            mid_slots = {}
+        # module_id 槽（末位参数/字符串常量）先补进扩展表，再做 tail 追加
+        result = list(self.gvar_table)
+        for slot, value in sorted(mid_slots.items()):
+            if slot >= 0:
+                while len(result) <= slot:
+                    result.append(None)
+                result[slot] = value
+                _collect(value)
         extra: List[Any] = []
         for item in self.fas.symbol_slots[self.fas.nsyms :]:
             if isinstance(item, tuple) and len(item) == 2 and item[0] == "SYMBOL":
@@ -1031,9 +1139,7 @@ class LispGenerator:
                     existing.add(name)
                     extra.append(item)
         if extra:
-            result = self.gvar_table + extra
-        else:
-            result = self.gvar_table
+            result = result + extra
         # gvar_table / symbol_slots 在 `__init__` 后不可变，逐函数重复全量
         # 收集会退化 O(F×N)（t21 大文件 5000 函数 × 1.5 万符号实测）。缓存
         # 结果，输出与逐次计算逐字节一致。
@@ -1356,6 +1462,16 @@ class LispGenerator:
         self._module_info_cache = info
         return info
 
+    def _module_has_top_level_code(self) -> bool:
+        """模块代码是否含顶层表达式（混合文件），用于参数名回退启发式判定。"""
+        info = self._analyze_module_code()
+        if not info:
+            return False
+        for inst in info.get("instructions") or []:
+            if inst.op_name not in ("NOP", "DEFUN", "DEFUN_ALT", "END_DEFUN", "INIT_DONE"):
+                return True
+        return False
+
     def _emit_module_top_level(self, module_info: Optional[Dict[str, Any]]) -> List[str]:
         """把 seg1 模块代码中的顶层表达式渲染为顶层 Lisp 行。"""
         if not module_info:
@@ -1390,7 +1506,30 @@ class LispGenerator:
             "localized_globals": set(),
         }
         lines = gen._render_block(spec, clean, 0, len(clean), 0)
-        return [line for line in lines if line.strip()]
+        sanitized: List[str] = []
+        bare_atom = re.compile(r"^[^\s()\";]+$")
+        empty_form = re.compile(r"^\(\s*(?:progn|if|while|foreach)\s*\)$")
+        glued = re.compile(r"^([^\s()\";]+)(\(.*)$")
+        for line in lines:
+            stripped = line.strip()
+            if not stripped:
+                continue
+            if stripped.startswith(";;"):
+                sanitized.append(line)
+                continue
+            m = glued.match(stripped)
+            if m and m.group(1) not in ("quote", "function"):
+                line = line[: len(line) - len(stripped)] + m.group(2)
+                stripped = line.strip()
+            if bare_atom.match(stripped):
+                # Top-level bare symbols (registration/tail artifacts such as
+                # T/nil/#-sbcl) are not valid AutoLISP top-level forms.
+                continue
+            if empty_form.match(stripped):
+                sanitized.append(line[: len(line) - len(stripped)] + "nil")
+                continue
+            sanitized.append(line)
+        return sanitized
 
     def _wrap_conditional_defuns(self, lines: List[str], specs: List[Dict[str, Any]]) -> List[str]:
         """把条件绑定的 c: 命令 defun 包裹进 if 守卫（seg1 模块代码检测）。"""
@@ -1831,42 +1970,13 @@ class LispGenerator:
     def _filter_runnable_specs(
         self, specs: List[Dict[str, Any]], extra_keep: Optional[Set[str]] = None
     ) -> List[Dict[str, Any]]:
-        command_names = {spec["name"] for spec in specs if spec["name"].lower().startswith("c:")}
-        if not command_names:
-            return specs
+        """保留全部 DEFUN（含未被命令引用的库函数/变参函数）。
 
-        name_to_spec: Dict[str, Dict[str, Any]] = {}
-        for spec in specs:
-            names = {
-                spec["name"],
-                self._normalize_symbol(spec.get("original_name", ""), spec["name"], allow_command_prefix=True),
-            }
-            for name in names:
-                if name:
-                    name_to_spec[name.lower()] = spec
-
-        # 模块级 init / 顶层表达式在加载时执行，其副作用必须保留；
-        # 它们引用的函数也随可达性分析被保留。
-        keep = set(command_names)
-        keep.update(spec["name"] for spec in specs if spec["is_init"])
-        for ref in extra_keep or set():
-            ref_spec = name_to_spec.get(str(ref).lower())
-            if ref_spec:
-                keep.add(ref_spec["name"])
-        changed = True
-        while changed:
-            changed = False
-            for spec in specs:
-                if spec["name"] not in keep:
-                    continue
-                for ref in spec.get("body_symbols", []):
-                    ref_name = self._normalize_symbol(ref, ref, allow_command_prefix=True).lower()
-                    ref_spec = name_to_spec.get(ref_name)
-                    if ref_spec and ref_spec["name"] not in keep:
-                        keep.add(ref_spec["name"])
-                        changed = True
-
-        return [spec for spec in specs if spec["name"] in keep]
+        以前对含命令文件做过可达性裁剪，会丢失公开 API（atlisp_u 500+ 函数
+        只能反编译出 ~284 个），也使 decompile→compile→decompile 语义不完整。
+        seg0 中每个 DEFUN 都是真实函数定义，反编译应完整还原。
+        """
+        return specs
 
     def _emit_init(self, spec: Dict[str, Any]) -> List[str]:
         """模块级 init 代码作为顶层形式输出（而非 defun 包装）。"""
@@ -1922,7 +2032,10 @@ class LispGenerator:
             slash = " /" if args_text else "/"
             local_text = slash + " " + " ".join(locals_list)
 
-        lines.append(f'(defun {spec["name"]} ({args_text}{local_text})')
+        emitted_name = spec["name"]
+        if re.match(r"^\*error\*_\d+$", emitted_name, re.IGNORECASE):
+            emitted_name = "*error*"
+        lines.append(f'(defun {emitted_name} ({args_text}{local_text})')
         if not body_lines:
             body_lines = ["  nil"]
         lines.extend(body_lines)
@@ -2213,15 +2326,19 @@ class LispGenerator:
                         flush_stack()
                         head = f'({loop_info["keyword"]} {loop_info["head"]}'
                         lines.append(f'{"  " * indent}{head}')
-                        lines.extend(
-                            self._render_block(
-                                spec,
-                                instructions,
-                                loop_info["body_start"],
-                                loop_info["body_end"],
-                                indent + 1,
-                            )
+                        loop_body = self._render_block(
+                            spec,
+                            instructions,
+                            loop_info["body_start"],
+                            loop_info["body_end"],
+                            indent + 1,
                         )
+                        if not any(
+                            ln.strip() and not ln.strip().startswith(";;")
+                            for ln in loop_body
+                        ):
+                            loop_body = [f'{"  " * (indent + 1)}nil']
+                        lines.extend(loop_body)
                         lines.append(f'{"  " * indent})')
                         i = loop_info["after"]
                         continue
@@ -2481,7 +2598,11 @@ class LispGenerator:
         return lines
 
     def _emit_progn(self, body_lines: List[str], indent: int) -> List[str]:
-        if not body_lines:
+        meaningful = [
+            ln for ln in body_lines
+            if ln.strip() and not ln.strip().startswith(";;")
+        ]
+        if not meaningful:
             return [f'{"  " * indent}nil']
         return [f'{"  " * indent}(progn', *body_lines, f'{"  " * indent})']
 
@@ -2791,7 +2912,7 @@ class LispGenerator:
                 if symbol_list:
                     local_binding_names.extend(symbol_list)
                     continue
-                raw_name = self._gvar_symbol_gvar(left[1]) or f"arg_{len(args) + 1}"
+                raw_name = self._gvar_symbol(left[1]) or self._gvar_symbol_gvar(left[1]) or f"arg_{len(args) + 1}"
                 if self.is_stub_format:
                     # 多函数紧凑 stub：末位参数符号槽落在 nsyms 截断的 gvar 表
                     # 之外（t01/t09/t18 实测 A、N 不在基础 gvar 表内）。用扩展
@@ -2830,6 +2951,7 @@ class LispGenerator:
             and self._defun_headers_are_argc()
             and instructions
             and instructions[0].op_name == "DEFUN"
+            and not self._module_has_top_level_code()
         ):
             _ops = instructions[0].operands
             if len(_ops) >= 2 and _ops[0] == len(args) and _ops[3] in (0, 1):
@@ -3521,7 +3643,7 @@ class LispGenerator:
             inner = re.sub(r"[^\w:@-]+", "_", raw[1:-1]).strip("_")
             return f"*{(inner or prefix).lower()}*"
 
-        body = re.sub(r"[^\w+<>=.:@%?&$-]+", "_", body)
+        body = re.sub(r"[^\w+<>=.:@%?&$*!^~#-]+", "_", body)
         body = re.sub(r"_+", "_", body)
         if not body:
             body = prefix
@@ -3545,6 +3667,13 @@ class LispGenerator:
         return unique
 
     def _quote(self, value: str) -> str:
+        # CAD resource strings escape non-ANSI characters as `\U+XXXX`; when
+        # emitting UTF-8 source decode them back to real Unicode characters.
+        value = re.sub(
+            r"\\[uU]\+([0-9A-Fa-f]{4})",
+            lambda m: chr(int(m.group(1), 16)),
+            value,
+        )
         escaped = (
             value.replace("\\", "\\\\")
             .replace('"', '\\"')

@@ -60,6 +60,7 @@ from compiler.top_lambda import (
 
 ENCODE_POP = bytes([0x0A])
 
+
 def cmd_compile(
     source: str,
     output: str = "",
@@ -70,9 +71,11 @@ def cmd_compile(
     verify: bool = True,
     date=None,
     salt=None,
+    listing: str = "",
 ) -> str:
     if os.path.exists(source):
         from core.fas_core import decode_source_text
+
         with open(source, "rb") as f:
             source_code = decode_source_text(f.read())
     else:
@@ -175,25 +178,22 @@ def cmd_compile(
             for b in node.body:
                 yield from _iter_defuns(b)
             return
-        for _child in getattr(node, 'body', None) or []:
+        for _child in getattr(node, "body", None) or []:
             yield from _iter_defuns(_child)
-        for _child in getattr(node, 'forms', None) or []:
+        for _child in getattr(node, "forms", None) or []:
             yield from _iter_defuns(_child)
-        for _child in getattr(node, 'clauses', None) or []:
+        for _child in getattr(node, "clauses", None) or []:
             for _cl in _child or []:
                 yield from _iter_defuns(_cl)
-        if getattr(node, 'then', None) is not None:
+        if getattr(node, "then", None) is not None:
             yield from _iter_defuns(node.then)
-        if getattr(node, 'else_expr', None) is not None:
+        if getattr(node, "else_expr", None) is not None:
             yield from _iter_defuns(node.else_expr)
-        if getattr(node, 'cond', None) is not None:
+        if getattr(node, "cond", None) is not None:
             yield from _iter_defuns(node.cond)
 
     _all_defuns = list(_iter_defuns(program))
-    _has_cmd = any(
-        getattr(f, "is_command", False) or str(f.name).startswith("c:")
-        for f in _all_defuns
-    )
+    _has_cmd = any(getattr(f, "is_command", False) or str(f.name).startswith("c:") for f in _all_defuns)
     # 纯 &rest（min=0）：CAD 实测不收集 rest（b4=01 需至少一个必填参数）
     for _defun in defun_forms:
         if _defun.rest and not _defun.args and not _defun.optional:
@@ -222,9 +222,9 @@ def cmd_compile(
             continue
         if is_const_entry(sym):
             symtab.add_constant(sym[1])
-        elif isinstance(sym, str) and sym.startswith('__real_') and sym.endswith('__'):
-            _rv = float(sym[len('__real_'):-len('__')])
-            if f'__real_{_rv}__' in symtab.name_to_idx:
+        elif isinstance(sym, str) and sym.startswith("__real_") and sym.endswith("__"):
+            _rv = float(sym[len("__real_") : -len("__")])
+            if f"__real_{_rv}__" in symtab.name_to_idx:
                 # CAD 实数跨区重复注册：模块区与函数体区各自独立 gvar 槽
                 # （atlisp_u `(* 0.707 (getvar "viewsize") 0.1)` 的 0.1 在模块
                 # 顶层常量与函数体 @::dbclicked 各注册一次，fg 表两处都有）。
@@ -363,14 +363,17 @@ def cmd_compile(
                 _t0 = form.args[0]
                 _v1 = form.args[1]
                 _is_tl = (
-                    isinstance(_t0, QuotedExpr) and isinstance(_t0.expr, Symbol)
+                    isinstance(_t0, QuotedExpr)
+                    and isinstance(_t0.expr, Symbol)
                     and _t0.expr.name in _tl_names
                     and (isinstance(_v1, _LN) or (isinstance(_v1, QuotedExpr) and isinstance(_v1.expr, _LN)))
                 )
             elif isinstance(form, Setq):
                 for _t, _v in form.pairs:
-                    if isinstance(_t, Symbol) and _t.name in _tl_names and (
-                        isinstance(_v, _LN) or (isinstance(_v, QuotedExpr) and isinstance(_v.expr, _LN))
+                    if (
+                        isinstance(_t, Symbol)
+                        and _t.name in _tl_names
+                        and (isinstance(_v, _LN) or (isinstance(_v, QuotedExpr) and isinstance(_v.expr, _LN)))
                     ):
                         _is_tl = True
                         break
@@ -484,11 +487,12 @@ def cmd_compile(
             # in-package/use-package 编译进模块代码占一个额外 gvar 槽。
             _lam_extra = 0
             from compiler.ast_nodes import InPackage as _IP
+
             for _of in other_forms:
                 if isinstance(_of, _IP):
                     _lam_extra = 1
                     break
-                if (isinstance(_of, Call) and str(getattr(_of, "name", "")).lower() == "use-package"):
+                if isinstance(_of, Call) and str(getattr(_of, "name", "")).lower() == "use-package":
                     _lam_extra = 1
                     break
             _lam_slot = top_level_count + 2 - _ti + _lam_extra
@@ -499,11 +503,7 @@ def cmd_compile(
     # @::fasext i=2 → PUSH_G 69、@::vlx i=3 → PUSH_G 68）。
     elif top_lambda_binds and defun_forms:
         _tl_names_set = set(s for s, _ in top_lambda_binds)
-        _tl_index = {
-            f.name: idx
-            for idx, f in enumerate(defun_forms)
-            if f.name in _tl_names_set
-        }
+        _tl_index = {f.name: idx for idx, f in enumerate(defun_forms) if f.name in _tl_names_set}
         for _sym, _lam in top_lambda_binds:
             _i = _tl_index.get(_sym)
             if _i is None:
@@ -606,7 +606,7 @@ def cmd_compile(
             if str(_k) == "-lambda-":
                 _base = max(_base, 0)
             elif str(_k).startswith("-lambda-#"):
-                _tail = str(_k)[len("-lambda-#"):]
+                _tail = str(_k)[len("-lambda-#") :]
                 if _tail.isdigit():
                     _base = max(_base, int(_tail))
         _nkey = f"-lambda-#{_base + i + 1}"
@@ -658,19 +658,13 @@ def cmd_compile(
         # 逆序 = [rev, deps] → REV 先 DEPS 后）。不能用 offset 降序（n5 与
         # version 方向相反）。
         _top_keys = [k for k in func_offsets if func_offsets[k] not in dict(_fnd_seen).values()]
-        _fo_add_order = [
-            e[1] for e in symtab.entries
-            if isinstance(e, tuple) and len(e) == 2 and e[0] == "FUNCOBJ"
-        ]
+        _fo_add_order = [e[1] for e in symtab.entries if isinstance(e, tuple) and len(e) == 2 and e[0] == "FUNCOBJ"]
         _fo_by_name: dict = {}
         for _name, _off in func_offsets.items():
             for _fr in codegen._func_nested_defuns.get(_name, []):
                 _fo_by_name.setdefault(_fr[2], _fr[5])
         # 逆 FUNCOBJ 添加序的嵌套键（只取 _fnd_seen 中出现的名字）。
-        _nested_order = [
-            n for n in reversed(_fo_add_order)
-            if any(k == n for k, _ in _fnd_seen)
-        ]
+        _nested_order = [n for n in reversed(_fo_add_order) if any(k == n for k, _ in _fnd_seen)]
         for _nk in list(dict(_fnd_seen)):
             if _nk not in _nested_order:
                 _nested_order.append(_nk)
@@ -687,19 +681,14 @@ def cmd_compile(
         # string-utils s2la 在 [lambda, lambda, s2la] pos=2）。
         _n_funcobj = sum(1 for _e in symtab.entries if isinstance(_e, tuple) and _e and _e[0] == "FUNCOBJ")
         _nsyms_now = len(symtab.entries) - (len(defun_forms) + top_level_count) + 1
-        _pre_all = [
-            (off, k) for k, off in func_offsets.items()
-            if off in nested_ends
-        ]
+        _pre_all = [(off, k) for k, off in func_offsets.items() if off in nested_ends]
         _pre_all.sort(key=lambda x: x[0], reverse=True)
-        _has_real_nested = any(
-            not (str(k) == "-lambda-" or str(k).startswith("-lambda-#")) for _o, k in _pre_all
-        )
+        _has_real_nested = any(not (str(k) == "-lambda-" or str(k).startswith("-lambda-#")) for _o, k in _pre_all)
         if not _has_real_nested:
             # 仅 `-lambda-`：func_offsets 键序
-            _key_order = {k: i for i, (k, _o) in enumerate(
-                (k, off) for k, off in func_offsets.items() if off in nested_ends
-            )}
+            _key_order = {
+                k: i for i, (k, _o) in enumerate((k, off) for k, off in func_offsets.items() if off in nested_ends)
+            }
             _pre_all.sort(key=lambda x: _key_order.get(x[1], 10**9))
         else:
             # 父-子链修正（同 resource_builder，含 `-lambda-` 父——嵌套 kwote
@@ -709,9 +698,12 @@ def cmd_compile(
                 if (str(_pname) == "-lambda-" or str(_pname).startswith("-lambda-#")) and not nested_ends.get(_poff):
                     continue
                 _children = [
-                    j for j in range(len(_pre_all))
-                    if j != _pi and _pre_all[j][0] > _poff
-                    and nested_ends.get(_poff) and _poff < _pre_all[j][0] < nested_ends[_poff]
+                    j
+                    for j in range(len(_pre_all))
+                    if j != _pi
+                    and _pre_all[j][0] > _poff
+                    and nested_ends.get(_poff)
+                    and _poff < _pre_all[j][0] < nested_ends[_poff]
                 ]
                 if not _children:
                     continue
@@ -725,7 +717,7 @@ def cmd_compile(
         funcobj_map = {}
         for _nk, _no in _fnd_seen:
             _foi = _fo_by_name.get(_nk)
-            if _foi is None and '#dup' in str(_nk):
+            if _foi is None and "#dup" in str(_nk):
                 _base_name = _nested_defun_names.get(_nk)
                 if _base_name:
                     for _bkey, _bidx in _fo_by_name.items():
@@ -763,9 +755,7 @@ def cmd_compile(
         # 符号表——嵌套 defun 仅经前置 DEFCODE 区注册（resource_builder
         # nested_defun_names 映射回原名），注册进 symtab 会多一个 `*ERROR*#DUP`
         # 符号槽（atlisp_u 资源流 `5b *ERROR*#DUP 00` → CAD 无此槽、fg/seg0 错位）。
-        if isinstance(name, str) and (
-            name == "-lambda-" or name.startswith("-lambda-#") or "#dup" in name
-        ):
+        if isinstance(name, str) and (name == "-lambda-" or name.startswith("-lambda-#") or "#dup" in name):
             continue
         from compiler.cad_symbols import normalize_vla_name
 
@@ -791,16 +781,14 @@ def cmd_compile(
     _tl_lam_count = sum(1 for k in func_offsets if str(k).startswith("-lambda-#TL"))
     # 顶层 kwote lambda 不作为 symtab `-lambda-` 条目（module-mode `_emit_kwote`
     # 不再 get_or_add），entries 计数不含它；module_reg_count 不加 _tl_lam_count
-    #（否则 nsyms 少 1）。b 槽公式 / gv_var_pos 仍单独计入 func-obj。
+    # （否则 nsyms 少 1）。b 槽公式 / gv_var_pos 仍单独计入 func-obj。
     module_reg_count = len(defun_forms) + top_level_count
     # 顶层 kwote lambda 的 func-obj 槽（模块代码 PUSH_G 引用，DEFCODE 区注册
     # 的模块 rg 槽）：CAD setup 实测 func-obj=29 = 2*n_funcs+1+tlc+_tl_lam_count
     # - n_funcs_before（lambda 源码位置前的 defun 数）。
     _tl_funcobj_slots = {}
     for _tlk, _pos in _tl_kwote_pos.items():
-        _tl_funcobj_slots[_tlk] = (
-            2 * len(defun_forms) + 1 + top_level_count + n_cmds + _tl_lam_count - _pos
-        )
+        _tl_funcobj_slots[_tlk] = 2 * len(defun_forms) + 1 + top_level_count + n_cmds + _tl_lam_count - _pos
 
     # 纯顶层含顶层 `(set/setq 'sym (lambda ...))` 时，收集第二区符号
     # （lambda 体符号 + 参数，CAD DEFCODE 区前置注册，fg 表用）。顺序：源码
@@ -818,7 +806,7 @@ def cmd_compile(
         for _sym, _lam in top_lambda_binds:
             _lp = _lam.args
             if "/" in _lp:
-                _lp = _lp[:_lp.index("/")]
+                _lp = _lp[: _lp.index("/")]
             for _a in _lp:
                 _k = _nvn(str(_a))
                 _param_counts[_k] = _param_counts.get(_k, 0) + 1
@@ -843,7 +831,7 @@ def cmd_compile(
             # 真参数 = `/` 之前；`/` 后的局部变量照常注册为体符号。
             _lam_params = _lam.args
             if "/" in _lam_params:
-                _lam_params = _lam_params[:_lam_params.index("/")]
+                _lam_params = _lam_params[: _lam_params.index("/")]
             for _n in reversed(_fwd):
                 if isinstance(_n, str) and _n in _lam_params:
                     continue
@@ -949,8 +937,7 @@ def cmd_compile(
                 _first_defun_seen = True
                 _n_pre += 1
             elif isinstance(_f, (_Defpackage, _InPackage)) or (
-                isinstance(_f, _Call)
-                and str(_f.name).lower() in ("use-package", "defpackage")
+                isinstance(_f, _Call) and str(_f.name).lower() in ("use-package", "defpackage")
             ):
                 continue
             else:
@@ -986,9 +973,10 @@ def cmd_compile(
                 # merged_8 init/sequence `(defpackage :theme ...)` 实测在
                 # defmacro 注册后发射），计入 mid——否则模块代码丢语句、seg1
                 # 错位。
-                if isinstance(_f, _InPackage) or isinstance(_f, _Defpackage) or (
-                    isinstance(_f, _Call)
-                    and str(_f.name).lower() in ("use-package", "defpackage")
+                if (
+                    isinstance(_f, _InPackage)
+                    or isinstance(_f, _Defpackage)
+                    or (isinstance(_f, _Call) and str(_f.name).lower() in ("use-package", "defpackage"))
                 ):
                     _mid_counts[_cur_fn] += 1
                 elif _i < _last_defun_pos:
@@ -1029,8 +1017,11 @@ def cmd_compile(
             # 其后一槽；config/migrate C:@PROFILE symtab 3 → USUBR 操作数 4）。
             _vl_slot = (_first_cmd_slot + 1) if _first_cmd_slot is not None else 1
             module_code = build_mixed_command_module_code(
-                len(defun_forms), vl_idx=_vl_slot, func_names=_fn_names,
-                symtab=symtab, first_cmd_slot=_first_cmd_slot,
+                len(defun_forms),
+                vl_idx=_vl_slot,
+                func_names=_fn_names,
+                symtab=symtab,
+                first_cmd_slot=_first_cmd_slot,
             )
     else:
         module_code = build_module_code(len(defun_forms), nsyms=_pre_nsyms)
@@ -1137,8 +1128,10 @@ def cmd_compile(
                     if _v[0] == "SYMBOL":
                         _prev = gvar_map.get(_key)
                         if _prev is None or not (
-                            isinstance(_prev, int) and 0 <= _prev < len(_rg)
-                            and isinstance(_rg[_prev], tuple) and _rg[_prev][0] == "SYMBOL"
+                            isinstance(_prev, int)
+                            and 0 <= _prev < len(_rg)
+                            and isinstance(_rg[_prev], tuple)
+                            and _rg[_prev][0] == "SYMBOL"
                         ):
                             gvar_map[_key] = _idx
                     else:
@@ -1149,7 +1142,7 @@ def cmd_compile(
             # `PUSH_G <rg REAL 槽>`（merged 文件 constants.lsp `(setq
             # @::*seconds-per-day* 86400.0)` CAD 实测 `09 1b 00` = rg[27]），
             # 而非内联 PUSH_REAL。fg 表（函数体区）REAL 槽**不**适用模块代码
-            #（@lisp_u 顶层 `(setq @::*seconds-per-day* 86400.0)` 实测 rg 有槽、
+            # （@lisp_u 顶层 `(setq @::*seconds-per-day* 86400.0)` 实测 rg 有槽、
             # 模块代码 PUSH_G 引用它；旧实现按 fg 匹配 → 找不到 → 内联
             # PUSH_REAL → merged_2 seg1 差异 6 字节）。
             real_map = {}
@@ -1183,21 +1176,28 @@ def cmd_compile(
                 _tl_lam_count=_tl_lam_count,
                 tl_funcobj_slot=_tl_funcobj_slots.get("-lambda-#TL1") if _tl_funcobj_slots else None,
             )
-    seg0 = _patch_usubr_idx(seg0, seg1, symtab, fas_nsyms, all_func_args,
-                            codegen_nsyms=codegen_nsyms,
-                            params_by_name=params_by_name,
-                            lambda_args_by_func=lambda_args_by_func,
-                            nested_lambda_args=nested_lambda_args,
-                            nested_lambda_order=nested_lambda_order,
-                            has_top_forms=bool(other_forms),
-                            n_real_funcs=len(defun_forms),
-                            top_lambda_args=[_lambda_real_args(la) for _, la in top_lambda_binds]
-                            if top_lambda_binds and not defun_forms else None,
-                            top_lambda_offsets=_top_lambda_offsets,
-                            module_reg_count=module_reg_count,
-                            funcobj_map=funcobj_map,
-                            lambda_slot_map=lambda_slot_map,
-                            func_nested_lambdas_raw=codegen._func_nested_lambdas)
+    seg0 = _patch_usubr_idx(
+        seg0,
+        seg1,
+        symtab,
+        fas_nsyms,
+        all_func_args,
+        codegen_nsyms=codegen_nsyms,
+        params_by_name=params_by_name,
+        lambda_args_by_func=lambda_args_by_func,
+        nested_lambda_args=nested_lambda_args,
+        nested_lambda_order=nested_lambda_order,
+        has_top_forms=bool(other_forms),
+        n_real_funcs=len(defun_forms),
+        top_lambda_args=(
+            [_lambda_real_args(la) for _, la in top_lambda_binds] if top_lambda_binds and not defun_forms else None
+        ),
+        top_lambda_offsets=_top_lambda_offsets,
+        module_reg_count=module_reg_count,
+        funcobj_map=funcobj_map,
+        lambda_slot_map=lambda_slot_map,
+        func_nested_lambdas_raw=codegen._func_nested_lambdas,
+    )
     # 第二轮：用 patch 后的 seg0 重建 seg1（代码引用长度依赖 seg0 最终长度）。
     seg1 = resource.build(
         func_offsets,
@@ -1233,9 +1233,7 @@ def cmd_compile(
         try:
             from compiler.fas_verify import verify_fas
 
-            ok, _vissues = verify_fas(
-                seg0, seg1, fas_nsyms, label=os.path.basename(output) or "output"
-            )
+            ok, _vissues = verify_fas(seg0, seg1, fas_nsyms, label=os.path.basename(output) or "output")
             _vwarns = [v for v in _vissues if v.startswith("WARN ")]
             _verrs = [v for v in _vissues if not v.startswith("WARN ")]
             for _vi in _vwarns:
@@ -1255,6 +1253,12 @@ def cmd_compile(
     writer = FasWriter(symtab, date=date, salt=salt)
     writer.write(output, seg0, seg1, sec2_items=sec2_items, nsyms=fas_nsyms, compact=True)
     print(f"Compiled to {output}")
+    if listing:
+        from compiler.listing import write_listing
+
+        target = write_listing(source_code, output, listing)
+        if target != "-":
+            print(f"Listing written to {target}")
 
     if report_json:
         assert stats is not None

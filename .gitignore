@@ -19,6 +19,7 @@ dist/
 build/
 .pytest_cache/
 .mypy_cache/
+.atlispcc-cache/
 .vscode/
 disasm_output_utf8.txt
 D:/

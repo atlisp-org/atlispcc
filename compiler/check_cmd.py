@@ -53,16 +53,67 @@ def _check_lsp(path: str, encoding: str = "ansi") -> Dict[str, Any]:
         "ok": False,
         "errors": [],
         "warnings": [],
+        "error_details": [],
+        "warning_details": [],
         "info": {},
     }
+    import re as _re
+
+    def _basic_detail(msg: str, severity: str) -> Dict[str, Any]:
+        m = _re.search(r"\bline\s+(\d+)", msg)
+        line = int(m.group(1)) if m else 1
+        col = 1
+        mcol = _re.search(r"\bcol(?:umn)?\s+(\d+)", msg)
+        if mcol:
+            col = int(mcol.group(1))
+        code = "validate"
+        low = msg.lower()
+        if "unused" in low:
+            code = "unused-variable"
+        elif "dangerous" in low:
+            code = "dangerous-call"
+        elif "closing parenthesis" in low or "parentheses" in low:
+            code = "syntax"
+        return {
+            "message": msg,
+            "code": code,
+            "severity": severity,
+            "line": line,
+            "column": col,
+            "end_line": line,
+            "end_column": col,
+        }
+
     with open(path, "rb") as handle:
         text = decode_source_text(handle.read())
     tokens, token_errors = tokenize(text)
     forms, parse_errors = parse_tokens(tokens)
     errors = token_errors + validate_balance(tokens) + parse_errors + validate_ast(forms)
     warnings = validate_danger(forms) + validate_unused(forms) + validate_command(forms)
+    if not token_errors and not parse_errors:
+        try:
+            from compiler.diagnostics import format_diagnostic, static_diagnostics_detailed
+
+            _diag_errors, diag_details = static_diagnostics_detailed(text)
+            for detail in diag_details:
+                result["warning_details"].append(detail)
+                formatted = format_diagnostic(detail)
+                warnings.append(formatted)
+                result.setdefault("_diag_formatted", set()).add(formatted)
+        except Exception:  # noqa: BLE001 - diagnostics are advisory only
+            pass
     result["errors"].extend(errors)
     result["warnings"].extend(warnings)
+    result["error_details"].extend(_basic_detail(m, "error") for m in errors)
+    # details for pre-existing validate warnings (dedup by message)
+    existing_msgs = {d.get("message") for d in result["warning_details"]}
+    existing_msgs |= set(result.pop("_diag_formatted", set()) or set())
+    for wm in warnings:
+        if wm in existing_msgs:
+            continue
+        d = _basic_detail(wm, "warning")
+        result["warning_details"].append(d)
+        existing_msgs.add(wm)
 
     if not errors:
         from compiler.compile_cmd import cmd_compile
@@ -289,23 +340,54 @@ def _sarif(results: List[Dict[str, Any]]) -> Dict[str, Any]:
         },
     ]
     sarif_results: List[Dict[str, Any]] = []
+    seen_rule_ids = {r["id"] for r in rules}
     for res in results:
         for level, key in (("error", "errors"), ("warning", "warnings")):
-            for msg in res.get(key, []):
-                sarif_results.append(
-                    {
-                        "ruleId": f"atlispcc.{level}",
-                        "level": level,
-                        "message": {"text": str(msg)},
-                        "locations": [
-                            {
-                                "physicalLocation": {
-                                    "artifactLocation": {"uri": os.path.abspath(res["path"]).replace(os.sep, "/")}
-                                }
-                            }
-                        ],
+            detail_key = "error_details" if level == "error" else "warning_details"
+            details = res.get(detail_key) or []
+            messages = res.get(key, [])
+            if details:
+                entries = details
+            else:
+                entries = [{"message": str(msg)} for msg in messages]
+            for detail in entries:
+                msg = str(detail.get("message", ""))
+                location: Dict[str, Any] = {
+                    "physicalLocation": {
+                        "artifactLocation": {"uri": os.path.abspath(res["path"]).replace(os.sep, "/")}
                     }
-                )
+                }
+                line = detail.get("line")
+                if line:
+                    region: Dict[str, Any] = {
+                        "startLine": int(line),
+                        "startColumn": int(detail.get("column") or 1),
+                        "endLine": int(detail.get("end_line") or line),
+                        "endColumn": int(detail.get("end_column") or detail.get("column") or 1),
+                    }
+                    location["physicalLocation"]["region"] = region
+                item: Dict[str, Any] = {
+                    "ruleId": f"atlispcc.{level}",
+                    "level": level,
+                    "message": {"text": msg},
+                    "locations": [location],
+                }
+                if detail.get("code"):
+                    item["properties"] = {"code": detail.get("code")}
+                    # include a rule per diagnostic code for SARIF consumers
+                    code_id = f"atlispcc.{detail.get('code')}"
+                    if code_id not in seen_rule_ids:
+                        seen_rule_ids.add(code_id)
+                        rules.append(
+                            {
+                                "id": code_id,
+                                "name": str(detail.get("code")),
+                                "shortDescription": {"text": str(detail.get("code"))},
+                                "defaultConfiguration": {"level": level},
+                            }
+                        )
+                    item["ruleId"] = code_id
+                sarif_results.append(item)
     return {
         "version": "2.1.0",
         "$schema": "https://json.schemastore.org/sarif-2.1.0.json",

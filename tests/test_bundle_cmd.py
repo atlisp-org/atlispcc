@@ -153,7 +153,8 @@ def test_bundle_missing_lib_error_and_allow(tmp_path):
         lib_root=str(root / "lib" / "src"),
         no_deps=True,
     )
-    assert any("unresolved library references" in e for e in report["errors"])
+    assert any("unresolved library references" in w for w in report["warnings"])
+    assert report["errors"] == []
     report2 = bundle_project(
         str(root / "packages" / "app"),
         search_paths=[str(root / "packages")],
@@ -177,6 +178,90 @@ def test_bundle_cycle_error(tmp_path):
         lib_root=str(root / "lib" / "src"),
     )
     assert any("dependency cycle" in e for e in report["errors"])
+
+
+def test_bundle_prj_and_prv(tmp_path):
+    root = tmp_path / "proj"
+    _write(str(root / "a.lsp"), "(defun a () 1)\n")
+    _write(str(root / "b.lsp"), "(defun b () 2)\n")
+    _write(
+        str(root / "x.prj"),
+        '(VLISP-PROJECT-LIST :NAME "demo" :OWN-LIST ("a.lsp" "b.lsp"))\n',
+    )
+    out = tmp_path / "prj.vlx"
+    rep = bundle_project(str(root / "x.prj"), output=str(out), fmt="vlx")
+    assert rep["errors"] == []
+    assert rep["package"] == "demo"
+    assert out.is_file()
+
+    _write(str(root / "x.dcl"), "demo : dialog{}\n")
+    _write(
+        str(root / "app.prv"),
+        '(PRV-DEF (:target . "out.vlx")\n'
+        '  (:load-file-list (:lsp "a.lsp") (:prj "x.prj"))\n'
+        '  (:require-file-list (:dcl "x.dcl")))\n',
+    )
+    out2 = tmp_path / "prv.vlx"
+    rep2 = bundle_project(str(root / "app.prv"), output=str(out2), fmt="vlx")
+    assert rep2["errors"] == []
+    assert any(r.endswith("x.dcl") for r in rep2["resources"])
+    assert out2.is_file()
+
+
+def test_bundle_missing_resource_is_warning(tmp_path):
+    root = _make_bundle_tree(tmp_path)
+    _write(
+        str(root / "packages" / "app" / "pkg.lsp"),
+        PKG.format(name="app", extra="", files='"app" "missing.dll"'),
+    )
+    rep = bundle_project(
+        str(root / "packages" / "app"),
+        search_paths=[str(root / "packages")],
+        lib_root=str(root / "lib" / "src"),
+        dry_run=True,
+    )
+    assert rep["errors"] == []
+    assert any("missing.dll" in w for w in rep["warnings"])
+
+
+def test_bundle_incremental_cache(tmp_path):
+    root = _make_bundle_tree(tmp_path)
+    cache = tmp_path / "cache"
+    out = tmp_path / "app.vlx"
+    opts = dict(
+        output=str(out),
+        fmt="vlx",
+        search_paths=[str(root / "packages")],
+        lib_root=str(root / "lib" / "src"),
+        incremental=True,
+        cache_dir=str(cache),
+    )
+    r1 = bundle_project(str(root / "packages" / "app"), **opts)
+    assert r1["errors"] == [] and r1.get("cached") is False
+    assert out.is_file()
+    r2 = bundle_project(str(root / "packages" / "app"), **opts)
+    assert r2["errors"] == [] and r2.get("cached") is True
+    # 修改源码后重新构建
+    _write(str(root / "packages" / "app" / "app.lsp"), "(defun app-hello (s) s)\n")
+    r3 = bundle_project(str(root / "packages" / "app"), **opts)
+    assert r3["errors"] == [] and r3.get("cached") is False
+
+
+def test_bundle_own_namespace_satisfied(tmp_path):
+    root = _make_bundle_tree(tmp_path)
+    # 包自身命名空间 at-structure:* 不需要 lib 目录
+    _write(
+        str(root / "packages" / "app" / "app.lsp"),
+        "(require 'app:*)\n(defun app-hello () 1)\n",
+    )
+    rep = bundle_project(
+        str(root / "packages" / "app"),
+        search_paths=[str(root / "packages")],
+        lib_root=str(root / "lib" / "src"),
+        dry_run=True,
+    )
+    assert rep["errors"] == []
+    assert "app" in rep["lib"]["namespaces"]
 
 
 def test_bundle_run_json_report(tmp_path, capsys):

@@ -54,6 +54,23 @@ class Parser:
         return Program(forms=forms)
 
     def parse_form(self, quoted: bool = False) -> Node:
+        start_tok = self.peek()
+        start_pos = self.pos
+        node = self._parse_form_inner(quoted)
+        if node is not None and not isinstance(node, list):
+            end_tok = self.tokens[self.pos - 1] if self.pos > start_pos else start_tok
+            try:
+                # Source span metadata for diagnostics/listing (dynamic attrs;
+                # dataclass constructors stay backward compatible).
+                setattr(node, "_line", start_tok[2])
+                setattr(node, "_col", start_tok[3])
+                setattr(node, "_end_line", end_tok[2])
+                setattr(node, "_end_col", end_tok[3] + max(1, len(str(end_tok[1]))))
+            except Exception:
+                pass
+        return node
+
+    def _parse_form_inner(self, quoted: bool = False) -> Node:
         tok = self.peek()
         kind, val, _, _ = tok
         if kind == 'LPAREN':

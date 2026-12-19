@@ -81,3 +81,55 @@ def test_test_stop_on_error(tmp_path, capsys):
     assert rc == 1
     report = json.loads(capsys.readouterr().out)
     assert report["summary"]["total"] == 1
+
+
+def test_run_and_test_fas(tmp_path, capsys):
+    from compiler.compile_cmd import cmd_compile
+
+    src = tmp_path / "f.lsp"
+    src.write_text("(defun add (a b) (+ a b))\n(setq *top* 40)\n", encoding="utf-8")
+    fas = tmp_path / "f.fas"
+    cmd_compile(str(src), str(fas))
+    rc = run_cli([str(fas)], evals=["(add *top* 2)"])
+    assert rc == 0
+    assert "=> 42" in capsys.readouterr().out
+
+    # test 直接接受 .fas（含断言）
+    test_src = tmp_path / "t.lsp"
+    test_src.write_text(
+        "(defun inc (x) (+ x 1))\n(assert-equal 5 (inc 4))\n",
+        encoding="utf-8",
+    )
+    test_fas = tmp_path / "t.fas"
+    cmd_compile(str(test_src), str(test_fas))
+    assert run_tests_cli([str(test_fas)]) == 0
+    assert "[PASS]" in capsys.readouterr().out
+
+
+def test_run_invalid_fas_fails(tmp_path, capsys):
+    bad = tmp_path / "bad.fas"
+    bad.write_bytes(b"not a fas")
+    assert run_cli([str(bad)]) == 1
+    assert "Error" in capsys.readouterr().out
+
+
+def test_engine_vl_builtins(tmp_path, capsys):
+    src = tmp_path / "vl.lsp"
+    src.write_text(
+        '(assert-equal 2 (vl-string-search "c" "abcdef"))\n'
+        '(assert-equal "abXYef" (vl-string-subst "XY" "cd" "abcdef"))\n'
+        '(assert-equal "abc" (vl-string-trim " " "  abc  "))\n'
+        '(assert-equal \'(97 98) (vl-string->list "ab"))\n'
+        '(assert-equal "ab" (vl-list->string \'(97 98)))\n'
+        "(assert-equal 1 (vl-position 2 '(1 2 3)))\n"
+        "(assert (vl-every 'numberp '(1 2 3)))\n"
+        "(assert (vl-some 'numberp '(a 2 b)))\n"
+        "(assert-equal '(1 3) (vl-remove-if-not 'numberp '(1 a 3)))\n"
+        '(assert (wcmatch "abc123" "abc###"))\n'
+        '(assert (wcmatch "abc" "a*"))\n'
+        '(assert-equal "42" (vl-princ-to-string 42))\n'
+        "(assert (vl-catch-all-error-p (vl-catch-all-apply '/ '(1 0))))\n",
+        encoding="utf-8",
+    )
+    assert run_tests_cli([str(src)]) == 0
+    assert "[PASS]" in capsys.readouterr().out

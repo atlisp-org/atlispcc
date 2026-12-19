@@ -276,6 +276,13 @@ def main():
         help="write a structured compilation report (JSON) to the given path",
     )
     p_compile.add_argument(
+        "--listing",
+        nargs="?",
+        const="-",
+        default="",
+        help="write bytecode/source listing (.lst or .json; '-' for stdout)",
+    )
+    p_compile.add_argument(
         "--encoding",
         default="ansi",
         help="string/symbol encoding for FAS output "
@@ -315,6 +322,22 @@ def main():
         help="encoding for VLX member names / LOAD spec (default: ansi=system codepage)",
     )
 
+    # diff: structural comparison of .fas/.zelx/.vlx/.lsp
+    p_diff = sub.add_parser(
+        "diff",
+        help="Structural diff of two .fas/.zelx/.vlx/.lsp files",
+    )
+    p_diff.add_argument("a", help="first file")
+    p_diff.add_argument("b", help="second file")
+    p_diff.add_argument("--json", dest="json_out", action="store_true", help="print JSON report")
+    p_diff.add_argument(
+        "--source",
+        action="store_true",
+        help="for .fas, also diff decompiled source structure",
+    )
+    p_diff.add_argument("--encoding", default="ansi", help="encoding for VLX member names/LOAD spec")
+    p_diff.add_argument("--report", default="", help="write JSON report to this path")
+
     # analyze: call-graph / dependency analysis (.lsp or .fas)
     p_analyze = sub.add_parser("analyze", help="Call graph / dependency analysis of a .lsp or .fas file")
     p_analyze.add_argument("source", help="input .lsp or .fas file")
@@ -352,6 +375,10 @@ def main():
         choices=["cli", "bare"],
         default="cli",
         help="compile pipeline: cli (default, seg1 module code) or bare in-memory",
+    )
+    p_roundtrip.add_argument("--opt-all", action="store_true", help="run roundtrip for all optimization levels -O0..-O3")
+    p_roundtrip.add_argument(
+        "--eval", "-e", action="append", default=[], help="expression to compare semantically via the FAS VM (repeatable)"
     )
 
     # validate
@@ -395,7 +422,7 @@ def main():
     # run: headless AutoLISP execution via engine/ (SBCL)
     p_run = sub.add_parser(
         "run",
-        help="Execute .lsp file(s) without CAD via the bundled SBCL engine",
+        help="Execute .lsp/.fas file(s) without CAD via the bundled SBCL engine",
     )
     p_run.add_argument("files", nargs="*", help="input .lsp files (loaded in order)")
     p_run.add_argument(
@@ -415,7 +442,7 @@ def main():
     # test: run .lsp test files headlessly (one isolated engine process per file)
     p_test = sub.add_parser(
         "test",
-        help="Run .lsp test files headlessly via the bundled SBCL engine",
+        help="Run .lsp/.fas test files headlessly via the bundled SBCL engine",
     )
     p_test.add_argument("paths", nargs="+", help=".lsp test files or directories")
     p_test.add_argument("--engine", default="", help="path to engine/ (default: auto-detect)")
@@ -477,6 +504,18 @@ def main():
     p_bundle.add_argument("--no-verify", dest="verify", action="store_false", help="skip post-compile verification")
     p_bundle.add_argument("--json", dest="json_out", action="store_true", help="print the bundle report as JSON")
     p_bundle.add_argument("--report", default="", help="write the JSON bundle report to this path")
+    p_bundle.add_argument(
+        "--incremental",
+        action="store_true",
+        help="reuse cached bundle output keyed by merged source/resources/options hash",
+    )
+    p_bundle.add_argument("--cache-dir", default="", help="cache directory for --incremental")
+    p_bundle.add_argument("--jobs", "-j", type=int, default=1, help="parallel jobs hint (default 1)")
+    p_bundle.add_argument(
+        "--split-dir",
+        default="",
+        help="split mode: compile each source separately into DIR + manifest.json (no merged FAS/VLX)",
+    )
     p_bundle.add_argument("--date", default="", help="pin the FAS build stamp (M/D/YY) for reproducible builds")
     p_bundle.add_argument(
         "--salt",
@@ -521,7 +560,7 @@ def main():
     p_link.add_argument(
         "--merge-top-level",
         action="store_true",
-        help="also merge top-level expressions (simple linear forms only; " "rejects if/while/let/command module code)",
+        help="also merge top-level expressions (including if/while/let/cond control flow)",
     )
     p_link.add_argument(
         "--encoding",
@@ -674,12 +713,75 @@ def main():
     p_project.add_argument("--stop-on-error", action="store_true", help="stop at the first failure")
     p_project.add_argument("--json", action="store_true", help="print the report as JSON")
     p_project.add_argument("--report", default="", help="write the JSON report to this path")
+    p_project.add_argument(
+        "--incremental",
+        action="store_true",
+        help="skip unchanged sources based on source/output hashes (.atlispcc-cache)",
+    )
+    p_project.add_argument("--cache-dir", default="", help="cache directory for --incremental")
+    p_project.add_argument("--jobs", "-j", type=int, default=1, help="parallel compile jobs (default 1)")
+    p_project.add_argument("--watch", action="store_true", help="watch source changes and rebuild incrementally")
+    p_project.add_argument("--interval", type=float, default=1.0, help="watch polling interval in seconds")
     p_project.add_argument("--date", default="", help="pin the FAS build stamp (M/D/YY) for reproducible builds")
     p_project.add_argument(
         "--salt",
         default="",
         help="container salt: 'deterministic', 'seed:<n>', 'hex:<6..10 bytes>', or an integer seed",
     )
+
+    # vm: direct FAS bytecode VM execution / source-vs-FAS diff
+    p_vm = sub.add_parser(
+        "vm",
+        help="Execute .fas/.zelx/.vlx directly in the FAS bytecode VM (or diff with source)",
+    )
+    p_vm.add_argument("files", nargs="*", help="input .fas/.zelx/.vlx files")
+    p_vm.add_argument("--eval", "-e", action="append", default=[], help="evaluate expression after loading (repeatable)")
+    p_vm.add_argument("--print", dest="print_last", action="store_true", help="print the last loaded file's final value")
+    p_vm.add_argument("--diff", default="", metavar="SOURCE", help="compile SOURCE and compare VM behavior with the FAS input")
+    p_vm.add_argument("-O", type=int, default=0, choices=[0, 1, 2, 3], help="optimization level for --diff SOURCE (default 0)")
+    p_vm.add_argument("--json", dest="json_out", action="store_true", help="print JSON report")
+    p_vm.add_argument("--report", default="", help="write JSON report to this path")
+
+    # optdiff: optimizer semantic differential / fuzz
+    p_optdiff = sub.add_parser(
+        "optdiff",
+        help="Compare -O0..-O3 execution semantics using the FAS VM (or fuzz random programs)",
+    )
+    p_optdiff.add_argument("source", nargs="?", default="", help="input .lsp source (or omit with --fuzz)")
+    p_optdiff.add_argument("--eval", "-e", action="append", default=[], help="expression to evaluate (repeatable)")
+    p_optdiff.add_argument("--levels", default="0,1,2,3", help="comma-separated optimization levels (default 0,1,2,3)")
+    p_optdiff.add_argument("--json", dest="json_out", action="store_true", help="print JSON report")
+    p_optdiff.add_argument("--report", default="", help="write JSON report to this path")
+    p_optdiff.add_argument("--fuzz", type=int, default=0, help="run N generated programs instead of a source file")
+    p_optdiff.add_argument("--seed", type=int, default=0, help="fuzz seed (default 0)")
+
+    # build: workspace-level dependency graph + shared incremental cache
+    p_build = sub.add_parser(
+        "build",
+        help="Build an entire workspace (packages/*/pkg.lsp + referenced lib/src) with one shared cache",
+    )
+    p_build.add_argument("path", nargs="?", default="", help="workspace/packages directory")
+    p_build.add_argument("--workspace", dest="workspace_flag", default="", help="workspace/packages directory")
+    p_build.add_argument("-o", "--outdir", default="", help="output directory (default: <workspace>/_build)")
+    p_build.add_argument("-O", "--opt", type=int, default=0, choices=[0, 1, 2, 3], help="optimization level (default 0)")
+    p_build.add_argument("--encoding", default="ansi", help="string/symbol encoding (default: ansi)")
+    p_build.add_argument("--no-verify", dest="verify", action="store_false", help="skip post-compile verification")
+    p_build.add_argument("--incremental", action="store_true", help="reuse shared incremental cache")
+    p_build.add_argument("--cache-dir", default="", help="shared cache directory")
+    p_build.add_argument("--jobs", "-j", type=int, default=1, help="parallel compile jobs (default 1)")
+    p_build.add_argument("--clean", action="store_true", help="clean cache/output directory before building")
+    p_build.add_argument("--dry-run", action="store_true", help="list build graph/files without compiling")
+    p_build.add_argument("--no-lib", dest="include_lib", action="store_false", help="do not include lib/src namespaces")
+    p_build.add_argument("--lib-root", default="", help="path to lib/src (default auto-detect)")
+    p_build.add_argument("--json", dest="json_out", action="store_true", help="print JSON report")
+    p_build.add_argument("--report", default="", help="write JSON report to this path")
+    p_build.add_argument("--date", default="", help="pin the FAS build stamp (M/D/YY)")
+    p_build.add_argument("--salt", default="", help="container salt: deterministic/seed/hex/seed integer")
+
+    # documented shorthand flags (VM is already used for .fas/.zelx)
+    for _p in (p_run, p_test):
+        _p.add_argument("--vm", action="store_true", help="use the built-in FAS VM for artifact inputs (default)")
+        _p.add_argument("--fas", action="store_true", help="alias for --vm / artifact inputs")
 
     args = parser.parse_args()
 
@@ -699,6 +801,7 @@ def main():
             verify=args.verify,
             date=args.date or None,
             salt=args.salt or None,
+            listing=args.listing,
         )
         return 0
 
@@ -712,13 +815,32 @@ def main():
             print(json.dumps(info, indent=2, ensure_ascii=False))
         return 0
 
+    if args.command == "diff":
+        from compiler.diff_cmd import run_diff
+
+        return run_diff(
+            args.a,
+            args.b,
+            json_out=args.json_out,
+            encoding=args.encoding,
+            report_path=args.report,
+            source=args.source,
+        )
+
     if args.command == "analyze":
         return cmd_analyze(args.source, format=args.format, output=args.output, no_cc=args.no_cc)
 
     if args.command == "roundtrip":
         from compiler.roundtrip import run_roundtrip
 
-        return run_roundtrip(args.source, opt_level=args.opt, keep=args.keep, pipeline=args.pipeline)
+        return run_roundtrip(
+            args.source,
+            opt_level=args.opt,
+            keep=args.keep,
+            pipeline=args.pipeline,
+            opt_all=args.opt_all,
+            evals=args.eval or None,
+        )
 
     if args.command in ("disasm", "disassemble"):
         cmd_disassemble(args.source, args.output)
@@ -810,6 +932,10 @@ def main():
             separate_namespace=args.separate_namespace,
             json_out=args.json_out,
             report_path=args.report,
+            incremental=args.incremental,
+            cache_dir=args.cache_dir,
+            jobs=args.jobs,
+            split_dir=args.split_dir,
         )
 
     if args.command == "zelx":
@@ -952,6 +1078,74 @@ def main():
             dry_run=args.dry_run,
             stop_on_error=args.stop_on_error,
             json_out=args.json,
+            report_path=args.report,
+            date=args.date or None,
+            salt=args.salt or None,
+            incremental=args.incremental,
+            cache_dir=args.cache_dir,
+            jobs=args.jobs,
+            watch=args.watch,
+            interval=args.interval,
+        )
+
+    if args.command == "vm":
+        from compiler.vm_cmd import run_vm
+
+        return run_vm(
+            args.files,
+            evals=args.eval,
+            print_last=args.print_last,
+            diff_source=args.diff,
+            json_out=args.json_out,
+            report_path=args.report,
+            opt_level=args.O,
+        )
+
+    if args.command == "optdiff":
+        from compiler.optdiff import run_optdiff
+
+        levels = []
+        for part in str(args.levels).split(","):
+            part = part.strip()
+            if not part:
+                continue
+            try:
+                levels.append(int(part))
+            except ValueError:
+                p_optdiff.error(f"invalid optimization level: {part}")
+        if not levels:
+            p_optdiff.error("--levels must contain at least one level")
+        return run_optdiff(
+            args.source,
+            evals=args.eval,
+            levels=tuple(levels),
+            json_out=args.json_out,
+            report_path=args.report,
+            fuzz=args.fuzz,
+            seed=args.seed,
+        )
+
+    if args.command == "build":
+        from compiler.workspace_cmd import run_build
+
+        workspace = args.workspace_flag or args.path
+        if not workspace:
+            p_build.error("workspace directory is required (positional path or --workspace)")
+        _validate_build_options(p_build, args)
+        return run_build(
+            workspace,
+            outdir=args.outdir,
+            opt_level=args.opt,
+            encoding=args.encoding,
+            verify=args.verify,
+            incremental=args.incremental,
+            cache_dir=args.cache_dir,
+            jobs=args.jobs,
+            clean=args.clean,
+            dry_run=args.dry_run,
+            include_lib=args.include_lib,
+            lib_root=args.lib_root,
+            json_out=args.json_out,
             report_path=args.report,
             date=args.date or None,
             salt=args.salt or None,

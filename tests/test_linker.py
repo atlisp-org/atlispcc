@@ -328,15 +328,20 @@ def test_link_merges_top_level_expressions():
                 os.unlink(p)
 
 
-def test_link_rejects_complex_top_level():
-    """Jumps/let/command module code is rejected instead of silently dropped."""
-    src1 = "(defun ma (x) (+ x 1))\n(if T (setq *x* 1))\n"
-    src2 = "(defun mb (y) (* y 2))\n"
+def test_link_merges_control_flow_top_level():
+    """Control-flow top-level module code (if/while/let) is merged and runnable."""
+    from compiler.fas_vm import run_fas_files
+
+    src1 = "(setq *x* 1)\n(if (> *x* 0) (setq *y* 10) (setq *y* 20))\n(defun ma (n) (+ n *x* *y*))\n"
+    src2 = "(setq *z* 5)\n(while (< *z* 8) (setq *z* (1+ *z*)))\n(defun mb () (+ (ma 1) *z*))\n"
     f1, f2 = _compile(src1), _compile(src2)
-    out = _tmp_fas("reject")
+    out = _tmp_fas("control")
     try:
-        with pytest.raises(ValueError, match="cannot merge top-level"):
-            link_fas([f1, f2], out, merge_top_level=True)
+        link_fas([f1, f2], out, merge_top_level=True)
+        rc, stdout, err = run_fas_files([out], evals=["(ma 1)", "(mb)", "*x*", "*y*", "*z*"])
+        assert rc == 0, err
+        assert "=> 12" in stdout and "=> 20" in stdout
+        assert "=> 8" in stdout
     finally:
         for p in (f1, f2, out):
             if os.path.exists(p):

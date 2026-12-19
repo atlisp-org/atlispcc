@@ -327,6 +327,198 @@
 (defsubr "equal" (args) (equal (first args) (second args)))
 (defsubr "not" (args) (null (first args)))
 
+;;; ── VLISP 常用函数（vl-string-*/vl-*/wcmatch/catch-all）────────────────────
+
+(defun al-string-list (args)
+  "把 AutoLISP 字符串/字符列表规范化为 CL 字符列表。"
+  (let ((x (first args)))
+    (cond
+      ((stringp x) (coerce x 'list))
+      ((null x) nil)
+      ((listp x) (mapcar (lambda (c) (if (characterp c) c (code-char (or c 32)))) x))
+      (t nil))))
+
+(defun al-list-string (chars)
+  (coerce (mapcar (lambda (c) (if (characterp c) c (code-char (or c 32)))) chars) 'string))
+
+(defsubr "vl-string->list" (args) (mapcar #'char-code (al-string-list args)))
+(defsubr "vl-list->string" (args) (al-list-string (first args)))
+
+(defsubr "vl-string-search" (args)
+  (let* ((needle (first args)) (hay (second args)) (start (or (third args) 0)))
+    (when (and (stringp needle) (stringp hay))
+      (let ((found (search needle hay :start2 start)))
+        (and found (>= found 0) found)))))
+
+(defsubr "vl-string-subst" (args)
+  (destructuring-bind (new old str &optional start) args
+    (if (and (stringp new) (stringp old) (stringp str))
+        (let* ((pos (search old str :start2 (or start 0))))
+          (if pos
+              (concatenate 'string (subseq str 0 pos) new (subseq str (+ pos (length old))))
+              str))
+        str)))
+
+(defun al-trim-chars (chars x)
+  (if (stringp chars)
+      (coerce chars 'list)
+      (let ((out '()))
+        (dolist (c (if (listp chars) chars nil))
+          (push (if (characterp c) c (code-char (or c 32))) out))
+        (nreverse out))))
+
+(defsubr "vl-string-trim" (args)
+  (let* ((chars (first args)) (s (second args)) (set (al-trim-chars chars s)))
+    (if (stringp s) (string-trim set s) s)))
+
+(defsubr "vl-string-left-trim" (args)
+  (let* ((chars (first args)) (s (second args)) (set (al-trim-chars chars s)))
+    (if (stringp s) (string-left-trim set s) s)))
+
+(defsubr "vl-string-right-trim" (args)
+  (let* ((chars (first args)) (s (second args)) (set (al-trim-chars chars s)))
+    (if (stringp s) (string-right-trim set s) s)))
+
+(defsubr "vl-position" (args)
+  (let ((x (first args)) (l (second args)) (idx 0) (found nil))
+    (dolist (item l)
+      (when (and (not found) (al-eq-num x item)) (setf found idx))
+      (incf idx))
+    found))
+
+(defsubr "vl-every" (args)
+  (let ((f (al-as-function (first args))) (lists (rest args)))
+    (if (null lists)
+        t
+        (let ((n (apply #'min (mapcar (lambda (l) (if (al-cons-p l) (length l) 0)) lists))))
+          (loop for i below n
+                always (al-call f (mapcar (lambda (l) (nth i l)) lists)))))))
+
+(defsubr "vl-some" (args)
+  (let ((f (al-as-function (first args))) (lists (rest args)))
+    (if (null lists)
+        nil
+        (let ((n (apply #'min (mapcar (lambda (l) (if (al-cons-p l) (length l) 0)) lists))))
+          (loop for i below n
+                for v = (al-call f (mapcar (lambda (l) (nth i l)) lists))
+                when v return v)))))
+
+(defsubr "vl-remove-if" (args)
+  (let ((f (al-as-function (first args))) (l (second args)))
+    (remove-if (lambda (x) (al-call f (list x))) l)))
+
+(defsubr "vl-remove-if-not" (args)
+  (let ((f (al-as-function (first args))) (l (second args)))
+    (remove-if-not (lambda (x) (al-call f (list x))) l)))
+
+(defun al-wildcard-to-regex (pattern)
+  "AutoLISP wcmatch 通配符 → SBCL 正则字符串（* ? # @ . ~ [] 基础子集）。"
+  (let ((out "\\A") (i 0) (n (length pattern)))
+    (loop while (< i n) do
+      (let ((ch (char pattern i)))
+        (cond
+          ((char= ch #\\)
+           (if (< (1+ i) n)
+               (progn (setf out (concatenate 'string out (regex-quote-char (char pattern (1+ i)))))
+                      (incf i 2))
+               (incf i)))
+          ((char= ch #\*) (setf out (concatenate 'string out ".*")) (incf i))
+          ((char= ch #\?) (setf out (concatenate 'string out ".")) (incf i))
+          ((char= ch #\#) (setf out (concatenate 'string out "[0-9]")) (incf i))
+          ((char= ch #\@) (setf out (concatenate 'string out "[A-Za-z]")) (incf i))
+          ((char= ch #\.) (setf out (concatenate 'string out "\\.")) (incf i))
+          ((char= ch #\~)
+           (if (< (1+ i) n)
+               (progn (setf out (concatenate 'string out (string (char pattern (1+ i)))))
+                      (incf i 2))
+               (incf i)))
+          (t (setf out (concatenate 'string out (regex-quote-char ch))) (incf i)))))
+    (concatenate 'string out "\\Z")))
+
+(defun regex-quote-char (ch)
+  (let ((s (string ch)))
+    (if (find ch "^$+()[]{}|\\." :test #'char=)
+        (concatenate 'string "\\" s)
+        s)))
+
+(defsubr "wcmatch" (args)
+  (let ((str (first args)) (pattern (second args)))
+    (if (and (stringp str) (stringp pattern))
+        (handler-case
+            (not (null (cl-ppcre-free-match pattern str)))
+          (error () nil))
+        nil)))
+
+(defvar *cl-ppcre-loaded* nil)
+(defun cl-ppcre-free-match (pattern str)
+  "不依赖 CL-PPCRE 的简化通配匹配（递归回溯，支持 * ? # @ ~ 与转义）。"
+  (labels ((match-here (pat-i str-i)
+             (cond
+               ((>= pat-i (length pattern)) (>= str-i (length str)))
+               (t
+                (let ((ch (char pattern pat-i)))
+                  (case ch
+                    (#\*
+                     (loop for k from str-i to (length str)
+                           when (match-here (1+ pat-i) k) return t
+                           finally (return nil)))
+                    (#\?
+                     (and (< str-i (length str)) (match-here (1+ pat-i) (1+ str-i))))
+                    (#\#
+                     (and (< str-i (length str)) (digit-char-p (char str str-i))
+                          (match-here (1+ pat-i) (1+ str-i))))
+                    (#\@
+                     (and (< str-i (length str)) (alpha-char-p (char str str-i))
+                          (match-here (1+ pat-i) (1+ str-i))))
+                    (#\~
+                     (and (< (1+ pat-i) (length pattern)) (< str-i (length str))
+                          (char-equal (char pattern (1+ pat-i)) (char str str-i))
+                          (match-here (+ pat-i 2) (1+ str-i))))
+                    (#\\
+                     (and (< (1+ pat-i) (length pattern)) (< str-i (length str))
+                          (char-equal (char pattern (1+ pat-i)) (char str str-i))
+                          (match-here (+ pat-i 2) (1+ str-i))))
+                    (otherwise
+                     (and (< str-i (length str)) (char-equal ch (char str str-i))
+                          (match-here (1+ pat-i) (1+ str-i))))))))))
+    (match-here 0 0)))
+
+(defsubr "vl-prin1-to-string" (args)
+  (let ((x (first args)))
+    (cond ((stringp x) (prin1-to-string x))
+          ((null x) "nil")
+          ((eq x t) "T")
+          ((symbolp x) (symbol-name x))
+          (t (prin1-to-string x)))))
+
+(defsubr "vl-princ-to-string" (args) (al-to-string (first args)))
+
+(defsubr "vl-catch-all-apply" (args)
+  (let ((f (first args)) (arglist (second args)))
+    (handler-case (al-call (al-as-function f) (or arglist nil))
+      (error (e) (make-cad-stub :kind 'VL-CATCH-ALL-ERROR :detail (format nil "~a" e))))))
+
+(defsubr "vl-catch-all-error-p" (args)
+  (let ((x (first args)))
+    (and (cad-stub-p x) (eq (cad-stub-kind x) 'VL-CATCH-ALL-ERROR))))
+
+(defsubr "vl-catch-all-error-message" (args)
+  (let ((x (first args)))
+    (if (and (cad-stub-p x) (eq (cad-stub-kind x) 'VL-CATCH-ALL-ERROR))
+        (cad-stub-detail x)
+        "")))
+
+(defsubr "vl-symbol-name" (args)
+  (let ((x (first args))) (if (symbolp x) (symbol-name x) nil)))
+
+(defsubr "vl-symbol-value" (args)
+  (let ((x (first args)))
+    (if (symbolp x)
+        (al-value x)
+        (error "参数类型错误: symbolp ~a" x))))
+
+(defsubr "vl-symbolp" (args) (symbolp (first args)))
+
 ;;; ── 几何（点 = (x y [z]) 列表）──────────────────────────────────────────────
 
 (defun al-point-coords (p)

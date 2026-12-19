@@ -3,6 +3,86 @@
 本文件记录 atlispcc 的版本变更。格式参考 [Keep a Changelog](https://keepachangelog.com/)，
 版本号遵循 [SemVer](https://semver.org/)。
 
+## [0.3.1] — 2026-12-19
+
+### Added
+
+- **无 CAD 执行与测试**：`atlispcc run` / `test` 支持 `.lsp`（`engine/` SBCL）与
+  `.fas`/`.zelx`/`.vlx`（内置 FAS 字节码 VM，`verify_fas` 校验后直接执行）；
+  `test` 逐文件隔离运行并自动发现目录内 `.lsp` + `.fas`，支持 `--json`/
+  `--stop-on-error`；无效 FAS 清晰失败。
+- **`atlispcc diff`**：结构化对比两个 `.fas` / `.zelx` / `.vlx` / `.lsp`
+  文件（nsyms、seg0/seg1 大小与首个差异偏移、符号/函数差集、VLX 成员/LOAD
+  规格、源码 defun/字符串差集），支持 `--json`、`--source`、`--report`。
+- **增量构建与 watch**：`project --incremental [--cache-dir DIR] [--jobs N]`、
+  `--watch [--interval S]`（`watch_project` 可编程）；`bundle --incremental
+  [--cache-dir DIR] [--jobs N]`（按合并源码/资源/选项哈希缓存输出）；
+  `compile --listing [FILE]` 输出字节码偏移/源码行号/反汇编 listing。
+- **`bundle` 支持 `.prj` / `.prv` 输入**：展开工程/应用清单的 `.lsp`/`.prj`
+  源码与 `.dcl`/`.txt`/`.fas` 等资源；缺失资源降级为 warning 跳过；包自身
+  命名空间 `(require 'pkg:*)` 视为已提供；未解析库引用降级为 warning。
+- **静态诊断**：`check` 的 `.lsp` 检查新增带行列范围的 AST 级 warning——
+  未定义函数、实参数量不匹配、可能未绑定变量、未使用变量、重复定义、危险调用
+  （`compiler/diagnostics.py`）。
+- **VLISP 内建扩展**（`engine/src/builtins.lisp`）：`vl-string-search` /
+  `vl-string-subst` / `vl-string-trim` / `vl-string->list` / `vl-list->string` /
+  `vl-position` / `vl-every` / `vl-some` / `vl-remove-if(-not)` / `wcmatch` /
+  `vl-catch-all-apply` / `vl-catch-all-error-p(-message)` /
+  `vl-prin1-to-string` / `vl-princ-to-string` / `vl-symbol-name(-value)`。
+- `scripts/package_matrix.py`：@lisp packages 全量 bundle/编译兼容性矩阵报告。
+- **真 FAS 字节码虚拟机**（`compiler/fas_vm.py`）：直接解码/执行 seg0 指令流与
+  seg1 顶层模块代码（算术/控制流/循环/递归/列表/字符串/闭包/`apply`/`mapcar`/
+  `kwote`/`let`/变参 与常用 VLISP 内建），不再经反编译；`run`/`test` 对
+  `.fas`/`.zelx`/`.vlx` 默认走 FAS VM；新增 `atlispcc vm <file> [--eval ...]
+  [--diff SOURCE] [--json]`。VM 内建 `princ/strcat/strlen/substr/strcase/
+  itoa/atoi/atof/strcase/wcmatch/vl-string-*/vl-list->string/
+  vl-position/vl-every/vl-some/vl-remove-if*/vl-catch-all-*/assert*` 等。
+- **优化器语义差分**（`compiler/optdiff.py`）：`atlispcc optdiff <source>
+  [--eval ...] [--levels 0,1,2,3] [--fuzz N --seed S]` 编译多优化级别并用 FAS VM
+  对比结果/输出；`roundtrip --opt-all` 逐级往返，`roundtrip --eval ...` 增加
+  原源码 vs 反编译源码的 VM 语义等价校验。
+- **精确源码位置诊断**：parser 为 AST 节点记录 line/column/end_line/end_column；
+  `static_diagnostics_detailed()` 输出结构化 warning（`undefined-function` /
+  `too-few/many-arguments` / `possibly-unbound-variable` / `unused-variable` /
+  `duplicate-definition` / `dangerous-call/command`）；`check --json` 增加
+  `warning_details`/`error_details`，`check --sarif` 的 `physicalLocation.region`
+  带真实行列范围；`compile --listing` 增加表达式级 `source_line/column` →
+  `bytecode_offset` 映射与顶层形式列/偏移、模块反汇编。
+- **工作区构建**（`compiler/workspace_cmd.py`）：`atlispcc build --workspace
+  DIR [-o OUT] [--incremental] [--cache-dir DIR] [--jobs N] [--clean]
+  [--no-lib] [--dry-run] [--json]` 解析 packages/*/pkg.lsp 与 lib/src 依赖图
+  （包/库节点、边、拓扑顺序、环检测），共享按源码/选项/编译器版本哈希的缓存，
+  跨包同名源文件缓存键不冲突。
+- **`bundle --split-dir DIR`**：按源文件拆分编译为独立 `.fas`（lib/<ns>/...
+  与 <pkg>/...），复制资源并输出 `manifest.json`（模块/加载顺序/资源/编译记录），
+  不再强制合并成单个 FAS。
+- **`link --merge-top-level` 控制流合并**：支持 `if`/`while`/`cond`/`let` 等
+  模块代码（分支相对偏移重定位），并修复混合输入函数的参数/常量/调用槽映射
+  （module_id/常量 gvar 解析、合并符号表重复槽）。
+- **反编译收敛**：ControlFlowAnalyzer 识别嵌套 DEFUN（kwote lambda/内嵌 defun）
+  并从宿主函数体剔除嵌套块、保留宿主剩余体（不再泄漏为顶层 c:init_tail）；
+  顶层裸原子/空形式清理、空循环/分支补 nil、Unicode `\U+XXXX` 解码；符号名
+  允许 `$`/`#`；quote 数据不再做特殊形式 arity 检查；`tests/atlisp_u.lsp`
+  roundtrip 达到 PASS（validate/再编译/缺 defun/缺字符串均通过）。
+- **packages 全量验证工具**：`scripts/packages_compare.py`（CAD golden seg0+seg1+
+  nsyms 对拍矩阵，缺失 golden 计入 missing_golden）；`package_matrix.py --check`
+  对实际构建的 FAS/VLX 运行 `check_file`。
+
+- 反编译语义修复：混合/多函数 stub 参数名（module_id 参数槽 + `_stub_extended_gvar`
+  补齐）、模块代码字符串/参数 module_id 槽（含布局冲突回退）、符号名保留
+  `* ! ^ ~ # $`、保留全部 DEFUN（不再按命令可达性裁剪）、`extract_stub_function_names`
+  优先 resource `function_catalog`、顶层表达式 + roundtrip docstring 过滤与源码
+  validate 降级为 WARN；`roundtrip` 对 compile_src 16 项与 platform.lsp 全通过。
+
+### Fixed
+
+- 宽格式 USUBR/FUNC 判定统一：`sym_count`/`len(symtab.entries) > 256` 时
+  即使 `nsyms <= 256` 也使用 5/6 字节宽格式（`patch.py`、`fas_verify.py`、
+  `use_short_subr`、`asm/assembler.py`），修复 at-cnc/at-hatch/at-text 等
+  8 个真实 package 文件的字节码误解析/验证失败；packages 645/645 编译通过。
+- `fas_verify` 对空模块（纯注释/空文件）放行；符号操作数范围按
+  `max(nsyms, 资源符号槽数)` 校验。
+
 ## [0.3.0] — 2026-12-18
 
 ### Added

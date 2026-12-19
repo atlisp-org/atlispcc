@@ -3,6 +3,8 @@
 from typing import Optional
 
 from compiler.resource_builder import _real_fmt
+
+
 def _subr_bytes(opcode: int, argc: int, idx: int, flags: int = 3, wide: bool = False) -> bytes:
     """stub USUBR/FUNC 编码：小文件 3 字节 `op <argc> <idx8>`；
     大文件（idx>255）USUBR 5 字节 `35 <argc> <idx16> <flags=3>`、FUNC 6 字节
@@ -15,17 +17,26 @@ def _subr_bytes(opcode: int, argc: int, idx: int, flags: int = 3, wide: bool = F
     return bytes([opcode, argc & 0xFF, idx & 0xFF])
 
 
-def _patch_usubr_idx(seg0: bytes, seg1: bytes, symtab, nsyms: int, func_args=None, codegen_nsyms: Optional[int] = None,
-                     params_by_name: Optional[dict] = None, lambda_args_by_func: Optional[dict] = None,
-                     nested_lambda_args: Optional[dict] = None,
-                     nested_lambda_order: Optional[dict] = None,
-                     has_top_forms: bool = False, n_real_funcs: int = 1,
-                     top_lambda_args: Optional[list] = None,
-                     top_lambda_offsets: Optional[dict] = None,
-                     module_reg_count: Optional[int] = None,
-                     funcobj_map: Optional[dict] = None,
-                     lambda_slot_map: Optional[dict] = None,
-                     func_nested_lambdas_raw: Optional[dict] = None) -> bytes:
+def _patch_usubr_idx(
+    seg0: bytes,
+    seg1: bytes,
+    symtab,
+    nsyms: int,
+    func_args=None,
+    codegen_nsyms: Optional[int] = None,
+    params_by_name: Optional[dict] = None,
+    lambda_args_by_func: Optional[dict] = None,
+    nested_lambda_args: Optional[dict] = None,
+    nested_lambda_order: Optional[dict] = None,
+    has_top_forms: bool = False,
+    n_real_funcs: int = 1,
+    top_lambda_args: Optional[list] = None,
+    top_lambda_offsets: Optional[dict] = None,
+    module_reg_count: Optional[int] = None,
+    funcobj_map: Optional[dict] = None,
+    lambda_slot_map: Optional[dict] = None,
+    func_nested_lambdas_raw: Optional[dict] = None,
+) -> bytes:
     """修正 stub 字节码的 USUBR 与参数槽索引为 CAD 的 gvar 槽 - 1。
 
     CAD 实测逆向：
@@ -61,10 +72,9 @@ def _patch_usubr_idx(seg0: bytes, seg1: bytes, symtab, nsyms: int, func_args=Non
         if funcobj_map:
             from decompiler.fas4_decompiler import Disassembler
 
-            _wide = nsyms > 256
+            _wide = nsyms > 256 or len(symtab.entries) > 256
             try:
-                _insts = Disassembler(short_subr=not _wide).disassemble(
-                    seg0, nsyms, sym_count=len(symtab.entries))
+                _insts = Disassembler(short_subr=not _wide).disassemble(seg0, nsyms, sym_count=len(symtab.entries))
             except Exception:
                 return seg0
             _out = bytearray()
@@ -85,9 +95,9 @@ def _patch_usubr_idx(seg0: bytes, seg1: bytes, symtab, nsyms: int, func_args=Non
         # 与 nsyms-1 通常一致，但多 kwote 时首 lambda 槽 ≠ nsyms-1），须重映射
         # PUSH_G `-lambda-` 引用。仅重映射 `-lambda-`，不动其它符号。
         _lam_entries = [
-            (_ei, _e[1]) for _ei, _e in enumerate(symtab.entries)
-            if isinstance(_e, tuple) and len(_e) == 2
-            and _e[0] == "SYMBOL" and str(_e[1]).upper() == "-LAMBDA-"
+            (_ei, _e[1])
+            for _ei, _e in enumerate(symtab.entries)
+            if isinstance(_e, tuple) and len(_e) == 2 and _e[0] == "SYMBOL" and str(_e[1]).upper() == "-LAMBDA-"
         ]
         if not _lam_entries:
             return seg0
@@ -98,8 +108,7 @@ def _patch_usubr_idx(seg0: bytes, seg1: bytes, symtab, nsyms: int, func_args=Non
 
         _wide = nsyms > 256
         try:
-            _insts = Disassembler(short_subr=not _wide).disassemble(
-                seg0, nsyms, sym_count=len(symtab.entries))
+            _insts = Disassembler(short_subr=not _wide).disassemble(seg0, nsyms, sym_count=len(symtab.entries))
         except Exception:
             return seg0
         _out = bytearray()
@@ -255,9 +264,7 @@ def _patch_usubr_idx(seg0: bytes, seg1: bytes, symtab, nsyms: int, func_args=Non
     # res 槽在 const 之后时按叶子数-1 补偏移。
     _const_collapse = []
     for _i, _v in enumerate(fg):
-        if isinstance(_v, tuple) and not (
-            len(_v) == 2 and _v[0] in ("SYMBOL", "STRING", "REAL", "CONS", "FUNC")
-        ):
+        if isinstance(_v, tuple) and not (len(_v) == 2 and _v[0] in ("SYMBOL", "STRING", "REAL", "CONS", "FUNC")):
             _leaves = _const_leaves(_v)
             if len(_leaves) > 1:
                 _cpos = _res_slot_of(str(_leaves[0]).upper())
@@ -340,15 +347,30 @@ def _patch_usubr_idx(seg0: bytes, seg1: bytes, symtab, nsyms: int, func_args=Non
     # loc-file 单元素列表 fg[94]）。排除原子（SYMBOL/STRING/REAL/CONS/FUNC）。
     const_map: dict = {}
     for idx, v in enumerate(fg):
-        if isinstance(v, tuple) and not (len(v) == 2 and v[0] in ("SYMBOL", "STRING", "REAL", "CONS", "FUNC")):
+        # Include dotted-pair constants (`('CONS', a, b)`) as well: there is no
+        # symbol/string gvar entry for them, and the fallback below would
+        # otherwise address the wrong slot.
+        if isinstance(v, tuple) and not (len(v) == 2 and v[0] in ("SYMBOL", "STRING", "REAL", "FUNC")):
             const_map.setdefault(v, idx)
-    if not gvar_map:
+    # Constants stored in the function table's module_id slot (var_pos+st_init)
+    # are addressed as gvar slot-1 too (small pure-function files can consist
+    # solely of list constants).
+    try:
+        from core.fas_core import build_module_id_slots as _bmid
+
+        for _slot, _val in _bmid(seg1, nsyms).items():
+            _struct = _strip_list_markers(_val)
+            if _struct is not None:
+                const_map.setdefault(_struct, _slot)
+    except Exception:
+        pass
+    if not gvar_map and not const_map:
         return seg0
     from decompiler.fas4_decompiler import Disassembler
 
     # 大文件（nsyms>256）：CAD 用 5 字节 USUBR/FUNC（idx16 + flags=3），
     # 反汇编须用 short_subr=False；小文件保持 3 字节（与 golden 逐字节一致）。
-    wide = nsyms > 256
+    wide = nsyms > 256 or len(symtab.entries) > 256
     try:
         insts = Disassembler(short_subr=not wide).disassemble(seg0, nsyms, sym_count=len(symtab.entries))
     except Exception:
@@ -416,7 +438,7 @@ def _patch_usubr_idx(seg0: bytes, seg1: bytes, symtab, nsyms: int, func_args=Non
     lambda_args_by_func = lambda_args_by_func or {}
     nested_lambda_args = nested_lambda_args or {}
     name_by_offset = {}
-    for _n, _o in (symtab.function_offsets.items() if hasattr(symtab, "function_offsets") else []):
+    for _n, _o in symtab.function_offsets.items() if hasattr(symtab, "function_offsets") else []:
         name_by_offset[_o] = str(_n).upper()
     cur_args = None
     cur_func = None
@@ -429,7 +451,7 @@ def _patch_usubr_idx(seg0: bytes, seg1: bytes, symtab, nsyms: int, func_args=Non
     if func_nested_lambdas_raw:
         for _fname, _fnl_raw in func_nested_lambdas_raw.items():
             _fstart = None
-            for _n, _o in (symtab.function_offsets.items() if hasattr(symtab, "function_offsets") else []):
+            for _n, _o in symtab.function_offsets.items() if hasattr(symtab, "function_offsets") else []:
                 if str(_n).upper() == _fname.upper():
                     _fstart = _o
                     break
@@ -648,7 +670,11 @@ def _patch_usubr_idx(seg0: bytes, seg1: bytes, symtab, nsyms: int, func_args=Non
                         _gs, _hit = gvar_slot(_arg)
                         _ni = _gs - 1 - (0 if _hit else offset)
                         if 0 <= _ni <= 0xFFFF:
-                            out += bytes([0x03] if (inst.op_name == "PUSH_VALUE" and _ni == 0 and not wide) else [0x03, _ni & 0xFF, (_ni >> 8) & 0xFF])
+                            out += bytes(
+                                [0x03]
+                                if (inst.op_name == "PUSH_VALUE" and _ni == 0 and not wide)
+                                else [0x03, _ni & 0xFF, (_ni >> 8) & 0xFF]
+                            )
                             continue
                 out += seg0[inst.offset : inst.offset + inst.size]
                 continue
@@ -694,9 +720,7 @@ def _patch_usubr_idx(seg0: bytes, seg1: bytes, symtab, nsyms: int, func_args=Non
                                 and const_structure[0] == "LIST"
                                 and isinstance(const_structure[1], (list, tuple))
                                 and all(
-                                    isinstance(x, tuple)
-                                    and len(x) == 2
-                                    and x[0] == "SYMBOL"
+                                    isinstance(x, tuple) and len(x) == 2 and x[0] == "SYMBOL"
                                     # locals 常量叶子是普通标识符；quoted 数据列表
                                     # 的 `:keyword` 叶子（audit `'(:package.install
                                     # ...)` 截断为 `:package`）**不**是 locals const。
@@ -712,9 +736,7 @@ def _patch_usubr_idx(seg0: bytes, seg1: bytes, symtab, nsyms: int, func_args=Non
                                     # offset=1 时 `- offset` 会错成 100（CAD 用 101）。
                                     new_idx = _al_slot
                                     if 0 <= new_idx <= 0xFFFF:
-                                        out += bytes(
-                                            [0x09, new_idx & 0xFF, (new_idx >> 8) & 0xFF]
-                                        )
+                                        out += bytes([0x09, new_idx & 0xFF, (new_idx >> 8) & 0xFF])
                                         continue
                             # 未命中 fg 的常量结构（deferred 字节区间引用，
                             # kernel 大文件 `_al-bind-alist '(dir)` 等实测）：
@@ -943,5 +965,3 @@ def _patch_usubr_idx(seg0: bytes, seg1: bytes, symtab, nsyms: int, func_args=Non
             continue
         out += seg0[inst.offset : inst.offset + inst.size]
     return bytes(out)
-
-
