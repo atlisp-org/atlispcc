@@ -84,7 +84,7 @@ from compiler.top_lambda import (
 )
 
 
-def cmd_decompile(source: str, output: str = "") -> str:
+def cmd_decompile(source: str, output: str = "", strict: bool = False) -> str:
     parser_obj = Fas4Parser()
     fas = parser_obj.parse(source)
     disasm = Disassembler(short_subr=use_short_subr(fas.bytecode, fas.nsyms, fas.function_catalog))
@@ -92,7 +92,7 @@ def cmd_decompile(source: str, output: str = "") -> str:
     cfa = ControlFlowAnalyzer(instructions, fas.function_catalog)
     functions = cfa.find_functions()
     gen = LispGenerator(fas)
-    result = gen.generate(functions, source)
+    result = gen.generate(functions, source, strict=strict)
 
     output = output or source.replace(".fas", "_decomp.lsp")
     with open(output, "w", encoding="utf-8") as f:
@@ -311,6 +311,11 @@ def main():
     p_decompile = sub.add_parser("decompile", aliases=["d"], help="Decompile .fas → .lsp")
     p_decompile.add_argument("source", help="input .fas file")
     p_decompile.add_argument("output", nargs="?", default="", help="output .lsp file (optional)")
+    p_decompile.add_argument(
+        "--strict",
+        action="store_true",
+        help="fail instead of emitting explicit DEGRADED markers when control flow cannot be restored",
+    )
 
     # info: quick overview without full decompile
     p_info = sub.add_parser("info", help="Quick overview of a .fas/.zelx file (header, segments, function catalog)")
@@ -589,7 +594,9 @@ def main():
         help="Merge .lsp sources (and optionally .fas bodies) into one .fas",
     )
     p_merge.add_argument(
-        "inputs", nargs="+", help="input .lsp files (merged in the given order); .fas requires --allow-lossy-fas"
+        "inputs",
+        nargs="+",
+        help="input .lsp files (merged in the given order); .fas requires --accept-fas or --allow-lossy-fas",
     )
     p_merge.add_argument("-o", "--output", default="", help="output .fas file")
     p_merge.add_argument(
@@ -622,9 +629,14 @@ def main():
         help="skip post-compile verification",
     )
     p_merge.add_argument(
+        "--accept-fas",
+        action="store_true",
+        help="accept .fas inputs when decompilation is lossless (top-level expressions preserved)",
+    )
+    p_merge.add_argument(
         "--allow-lossy-fas",
         action="store_true",
-        help="allow .fas inputs: they are decompiled and lose top-level expressions",
+        help="allow .fas inputs even when decompilation degrades control flow / loses top-level expressions",
     )
     p_merge.add_argument("--date", default="", help="pin the FAS build stamp (M/D/YY) for reproducible builds")
     p_merge.add_argument(
@@ -815,7 +827,11 @@ def main():
         return 0
 
     if args.command in ("decompile", "d"):
-        cmd_decompile(args.source, args.output)
+        try:
+            cmd_decompile(args.source, args.output, strict=bool(getattr(args, "strict", False)))
+        except Exception as exc:  # noqa: BLE001 - CLI clean error (e.g. strict degraded output)
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
         return 0
 
     if args.command == "info":
@@ -1000,6 +1016,7 @@ def main():
             verify=args.verify,
             show_analysis=args.analyze,
             allow_lossy_fas=args.allow_lossy_fas,
+            accept_fas=getattr(args, "accept_fas", False),
         )
 
     if args.command == "build-vlx":

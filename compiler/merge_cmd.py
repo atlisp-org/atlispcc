@@ -11,10 +11,13 @@ Inputs
 ``.lsp``
     Read and concatenated verbatim (Route A).
 ``.fas``
-    Decompiled first (Route B).  NOTE: the decompiler does not reproduce
-    top-level expressions, so a ``.fas`` input can only contribute its
-    ``defun`` bodies.  This is refused by default; pass ``--allow-lossy-fas``
-    to opt in explicitly.
+    Decompiled first (Route B).  The decompiler preserves seg1 top-level
+    expressions (``setq``/``set``/``princ``/calls) and simple control flow.
+    By default ``.fas`` inputs remain refused for backwards compatibility;
+    pass ``accept_fas=True`` to accept a ``.fas`` only when its decompilation
+    is lossless (no explicit ``DEGRADED`` markers / unhandled control-flow
+    warnings).  If decompilation is lossy, use ``allow_lossy_fas=True`` to
+    opt in explicitly and emit a warning.
 """
 
 from __future__ import annotations
@@ -35,7 +38,8 @@ def _read_lsp(path: str) -> str:
     return decode_source_text(Path(path).read_bytes())
 
 
-def _decompile_to_text(path: str) -> str:
+def _decompile_fas_with_warnings(path: str) -> Tuple[str, List[dict]]:
+    """Decompile a ``.fas`` and return ``(source_text, degraded_warnings)``."""
     from decompiler.fas4_decompiler import (
         ControlFlowAnalyzer,
         Disassembler,
@@ -60,16 +64,27 @@ def _decompile_to_text(path: str) -> str:
         instructions, fas.function_catalog,
         function_names=extract_stub_function_names(fas),
     )
-    return LispGenerator(fas).generate(cf.find_functions(), path)
+    gen = LispGenerator(fas)
+    text = gen.generate(cf.find_functions(), path)
+    return text, list(gen.degraded_warnings)
+
+
+def _decompile_to_text(path: str) -> str:
+    text, _warnings = _decompile_fas_with_warnings(path)
+    return text
 
 
 def merge_text(
-    inputs: Iterable[str], allow_lossy_fas: bool = False
+    inputs: Iterable[str],
+    allow_lossy_fas: bool = False,
+    accept_fas: bool = False,
 ) -> Tuple[str, List[Tuple[str, str]]]:
     """Return ``(merged_source, [(path, kind), ...])``.
 
-    ``.lsp`` inputs are preserved verbatim; ``.fas`` inputs are decompiled (and
-    therefore lose top-level expressions unless the caller opted in).
+    ``.lsp`` inputs are preserved verbatim.  ``.fas`` inputs are decompiled;
+    with ``accept_fas=True`` a ``.fas`` is accepted only when decompilation is
+    lossless (preserves top-level expressions with no degraded control flow).
+    ``allow_lossy_fas=True`` still accepts any ``.fas`` with a warning.
     """
     chunks: List[Tuple[str, str, str]] = []
     for path in inputs:
@@ -78,19 +93,32 @@ def merge_text(
             kind = "lsp"
             text = _read_lsp(path)
         elif low.endswith(".fas"):
-            if not allow_lossy_fas:
+            if not allow_lossy_fas and not accept_fas:
                 raise ValueError(
-                    f"{path}: .fas input is decompiled and does NOT preserve "
-                    "top-level expressions. Provide the .lsp source, or pass "
-                    "--allow-lossy-fas to merge the defun bodies only."
+                    f"{path}: .fas input requires explicit opt-in. Provide the "
+                    ".lsp source, pass --accept-fas to accept lossless "
+                    "decompilation (top-level expressions preserved), or pass "
+                    "--allow-lossy-fas to merge decompiled output even if lossy."
                 )
             kind = "fas"
-            text = _decompile_to_text(path)
-            print(
-                f"WARNING: {path}: .fas input is decompiled; top-level "
-                f"expressions are not preserved (--allow-lossy-fas)",
-                file=sys.stderr,
-            )
+            text, warnings = _decompile_fas_with_warnings(path)
+            if warnings and not allow_lossy_fas:
+                details = "; ".join(f"{w.get('kind')}: {w.get('detail')}" for w in warnings)
+                raise ValueError(
+                    f"{path}: .fas decompilation is lossy ({details}); provide "
+                    "the .lsp source or pass --allow-lossy-fas to merge anyway."
+                )
+            if warnings or (allow_lossy_fas and not accept_fas):
+                detail = (
+                    "; ".join(f"{w.get('kind')}: {w.get('detail')}" for w in warnings)
+                    if warnings
+                    else "no lossless-acceptance check was requested"
+                )
+                print(
+                    f"WARNING: {path}: .fas input is decompiled ({detail}) "
+                    "(--allow-lossy-fas)",
+                    file=sys.stderr,
+                )
         elif low.endswith(".zelx"):
             raise ValueError(
                 f"{path}: .zelx input is not supported; run `atlispcc unzelx` "
@@ -124,6 +152,7 @@ def cmd_merge(
     verify: bool = True,
     show_analysis: bool = False,
     allow_lossy_fas: bool = False,
+    accept_fas: bool = False,
 ) -> int:
     """Merge inputs, compile once, and return a process exit code."""
     for path in inputs:
@@ -132,7 +161,9 @@ def cmd_merge(
             return 1
 
     try:
-        merged, used = merge_text(inputs, allow_lossy_fas=allow_lossy_fas)
+        merged, used = merge_text(
+            inputs, allow_lossy_fas=allow_lossy_fas, accept_fas=accept_fas
+        )
     except (ValueError, OSError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1

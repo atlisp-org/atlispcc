@@ -133,3 +133,67 @@ def test_engine_vl_builtins(tmp_path, capsys):
     )
     assert run_tests_cli([str(src)]) == 0
     assert "[PASS]" in capsys.readouterr().out
+
+
+def test_engine_let_set_top_level_builtins(tmp_path, capsys):
+    src = tmp_path / "let_set.lsp"
+    src.write_text(
+        "(setq *a* 5)\n"
+        "(let ((x 2) (y 3)) (setq *b* (+ x y)))\n"
+        "(set 'legacy *a*)\n",
+        encoding="utf-8",
+    )
+    rc = run_cli([str(src)], evals=["(list *a* *b* legacy)"])
+    assert rc == 0
+    assert "=> (5 5 5)" in capsys.readouterr().out
+
+
+def test_engine_cross_eval_top_level_decompile(tmp_path, capsys):
+    """compile→decompile→engine evaluation matches the original source."""
+    from compiler.roundtrip import roundtrip
+    from compiler.engine_cmd import run_engine
+
+    src_text = (
+        '(setq *version* "1.0")\n'
+        "(defun add (a b) (+ a b))\n"
+        "(setq *sum* (add 2 3))\n"
+        '(princ "ready")\n'
+        "(if (> *sum* 4) (setq *big* T) (setq *big* nil))\n"
+        "(setq *i* 0)\n"
+        "(while (< *i* 3) (setq *i* (1+ *i*)))\n"
+        "(setq *s* 0)\n"
+        "(foreach x '(1 2 3) (setq *s* (+ *s* x)))\n"
+        "(setq *n* 0)\n"
+        "(repeat 2 (setq *n* (1+ *n*)))\n"
+        "(let ((x 2) (y 3)) (setq *b* (+ x y)))\n"
+        "(set 'legacy *sum*)\n"
+    )
+    decompiled, report, err = roundtrip(src_text, pipeline="cli")
+    assert err is None and report["ok"] is True
+    assert "DEGRADED" not in decompiled
+
+    orig = tmp_path / "orig.lsp"
+    dec = tmp_path / "dec.lsp"
+    orig.write_text(src_text, encoding="utf-8")
+    dec.write_text(decompiled, encoding="utf-8")
+    evals = [
+        "*version*",
+        "*sum*",
+        "*big*",
+        "*i*",
+        "*s*",
+        "*n*",
+        "*b*",
+        "legacy",
+        "(add 4 5)",
+    ]
+    rc1, out1, err1, _ = run_engine([str(orig)], evals=evals)
+    rc2, out2, err2, _ = run_engine([str(dec)], evals=evals)
+    assert rc1 == 0, err1
+    assert rc2 == 0, err2
+    assert out1 == out2
+
+    # Also exercise the CLI path on the decompiled source itself.
+    rc = run_cli([str(dec)], evals=["(list *version* *sum* *big* *i* *s* *n* *b*)", "legacy"])
+    assert rc == 0
+    assert "=> (1.0 5 T 3 6 2 5)" in capsys.readouterr().out

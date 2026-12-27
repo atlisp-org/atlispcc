@@ -92,6 +92,10 @@ def test_atlisp_u_roundtrip_validate():
         # 大文件应还原出大量 defun（含死代码过滤后可达集；`@::init` 命令链）。
         defuns = code.count('(defun ')
         assert defuns >= 200, f'atlisp_u roundtrip recovered {defuns} defuns'
+        # P1-3: seg1 顶层表达式（setq/set/调用/cond）须还原到反编译产物。
+        assert '(setq @::*version* "1.23.8")' in code
+        assert "(set '@::version @::*version*)" in code
+        assert '(setq @::*events* (list))' in code
         tokens, errs = tokenize(code)
         assert not errs, f'tokenize errors: {errs[:3]}'
         forms, errs = parse_tokens(tokens)

@@ -279,6 +279,17 @@
 
 (defsubr "eval" (args) (al-eval-form (first args)))
 
+;;; ── set / VLISP 兼容占位 ───────────────────────────────────────────────────
+
+(defsubr "set" (args)
+  (destructuring-bind (sym val) args
+    (when (symbolp sym)
+      (al-setq sym val))
+    val))
+
+(defsubr "vl-acad-defun" (args) (first args))
+(defsubr "vl-load-com" (args) (first args))
+
 ;;; ── 断言 / 错误（headless 测试 `atlispcc test` / `run` 用）──────────────────
 
 (defun al-assert-message (args index default)

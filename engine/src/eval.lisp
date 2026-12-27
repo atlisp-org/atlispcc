@@ -15,7 +15,7 @@
 (defparameter *special-forms*
   (mapcar #'al-int
           '("QUOTE" "FUNCTION" "IF" "WHILE" "FOREACH" "REPEAT" "COND"
-            "PROGN" "SETQ" "AND" "OR" "DEFUN"))
+            "PROGN" "SETQ" "LET" "AND" "OR" "DEFUN"))
   "特殊形式（不求值所有参数）符号集。")
 
 (defun special-form-p (sym) (member sym *special-forms* :test #'eq))
@@ -139,6 +139,7 @@
     (al::COND (al-eval-cond args))
     (al::PROGN (al-eval-forms args))
     (al::SETQ (al-eval-setq args))
+    (al::LET (al-eval-let args))
     (al::AND (al-eval-and args))
     (al::OR (al-eval-or args))
     (al::DEFUN (al-eval-defun args))))
@@ -188,6 +189,25 @@
           do (setf last (al-eval-form val))
              (al-setq var last))
     last))
+
+(defun al-eval-let (args)
+  "LET：绑定列表 ((v expr) ...) 或裸变量；动态绑定后在临时作用域求值 body。"
+  (let ((bindings (first args))
+        (body (rest args))
+        (pairs '()))
+    (dolist (b bindings)
+      (cond
+        ((al-cons-p b)
+         (let ((sym (first b)))
+           (when (symbolp sym)
+             (push (cons sym (al-eval-form (second b))) pairs))))
+        ((symbolp b)
+         (push (cons b nil) pairs))))
+    (setf pairs (nreverse pairs))
+    (let ((syms (mapcar #'car pairs)))
+      (dolist (p pairs) (al-bind (car p) (cdr p)))
+      (unwind-protect (al-eval-forms body)
+        (al-unbind-all syms)))))
 
 (defun al-eval-and (args)
   (if (null args)

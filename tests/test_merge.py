@@ -111,3 +111,47 @@ def test_merge_rejects_zelx_with_hint(tmp_path):
     p.write_bytes(b"!ZAS\x00")
     out = str(tmp_path / "out.fas")
     assert cmd_merge([str(p)], output=out, date=DATE, salt=SALT) == 1
+
+
+# ── P1-3: conditional .fas acceptance based on lossless decompilation ───────
+
+
+def test_merge_accept_fas_when_lossless(tmp_path):
+    src = _src(
+        tmp_path,
+        "top.lsp",
+        '(setq *v* 1)\n(defun f (x) (+ x *v*))\n(princ "ok")\n',
+    )
+    fas = str(tmp_path / "top.fas")
+    cmd_compile(src, fas, date=DATE, salt=SALT)
+
+    merged, used = merge_text([fas], accept_fas=True)
+    assert [k for _, k in used] == ["fas"]
+    assert "(setq *v* 1)" in merged
+    assert "(defun f" in merged
+    assert '(princ "ok")' in merged
+    assert "DEGRADED" not in merged
+
+    out = str(tmp_path / "merged.fas")
+    assert cmd_merge([fas], output=out, date=DATE, salt=SALT, accept_fas=True) == 0
+    assert os.path.exists(out)
+
+
+def test_merge_accept_fas_rejects_lossy_decompilation(tmp_path):
+    src = _src(
+        tmp_path,
+        "lossy.lsp",
+        "(setq *a* 1)\n(let ((x 2)) (if x (setq *b* 3) (setq *b* 4)))\n",
+    )
+    fas = str(tmp_path / "lossy.fas")
+    cmd_compile(src, fas, date=DATE, salt=SALT)
+
+    with pytest.raises(ValueError, match="lossy"):
+        merge_text([fas], accept_fas=True)
+
+    out = str(tmp_path / "lossy_out.fas")
+    assert cmd_merge([fas], output=out, date=DATE, salt=SALT, accept_fas=True) == 1
+    assert not os.path.exists(out)
+    # explicit lossy opt-in still works and keeps the degradation marker
+    merged, _used = merge_text([fas], allow_lossy_fas=True)
+    assert "DEGRADED" in merged
