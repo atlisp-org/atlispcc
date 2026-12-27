@@ -17,7 +17,7 @@
 验证不修改任何字节；发现问题返回 (ok: bool, issues: list[str])。
 """
 
-from typing import List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from decompiler.fas4_decompiler import Disassembler
 
@@ -44,24 +44,36 @@ def _defun_local_count(header: bytes) -> int | None:
     return a
 
 
-def verify_fas(
+def verify_fas_detailed(
     seg0: bytes,
     seg1: bytes,
     nsyms: int,
     label: str = "output",
-) -> Tuple[bool, List[str]]:
-    """验证编译产物。返回 (ok, issues)。
+) -> Tuple[bool, List[Dict[str, Any]]]:
+    """与 :func:`verify_fas` 相同的检查，但返回结构化诊断条目。
 
-    ``seg1`` 应为**明文**资源流（`ResourceBuilder.build()` 返回值；
-    加密发生在 FasWriter.write 阶段），内部直接重建 gvar 表。
-
-    ``ok`` 为 False 表示**致命**问题（UNK 误解析 / 符号引用越界 /
-    指令流覆盖不全 / 资源段损坏），这类问题会直接导致 CAD 加载访问
-    冲突 0xC0000005，须阻断编译。局部变量索引越界仅记为 warning
-    （CAD 帧分配含 `/ 局部变量`，DEFUN 头 argc 编码无法完整推断）。
+    每个条目包含 ``severity`` (``error``/``warning``)、``code``、``message``，
+    以及指令相关问题的字节码偏移 ``offset``（若有）。``ok`` 为 False 表示
+    存在致命问题。条目的顺序与 ``verify_fas`` 返回的 issues 顺序一致。
     """
-    issues: List[str] = []
-    warnings: List[str] = []
+    findings: List[Dict[str, Any]] = []
+
+    def add(
+        severity: str,
+        code: str,
+        message: str,
+        offset: Optional[int] = None,
+        op: Optional[str] = None,
+    ) -> None:
+        item: Dict[str, Any] = {"severity": severity, "code": code, "message": message}
+        if offset is not None:
+            item["offset"] = offset
+        if op is not None:
+            item["op"] = op
+        findings.append(item)
+
+    def fatal(code: str, message: str) -> None:
+        add("error", code, message)
 
     # 空模块（纯注释/空文件）合法：无字节码也无资源数据
     if not seg0 and not seg1:
@@ -86,17 +98,21 @@ def verify_fas(
         dis = Disassembler(short_subr=not wide)
         insts = dis.disassemble(seg0, nsyms, sym_count=sym_count)
     except Exception as e:  # noqa: BLE001
-        return False, [f"{label}: disasm failed: {e}"]
+        fatal("disasm-failed", f"{label}: disasm failed: {e}")
+        return False, findings
 
     # 1) UNK 操作码 & 指令流完整性
     unk = [i for i in insts if i.op_name.startswith("UNK_")]
     total = sum(i.size for i in insts)
     if unk:
         sample = ", ".join(f"@{i.offset:05x} {i.op_name}" for i in unk[:8])
-        issues.append(f"{label}: {len(unk)} UNK opcodes (misparse risk → 0xC0000005): {sample}")
+        msg = f"{label}: {len(unk)} UNK opcodes (misparse risk → 0xC0000005): {sample}"
+        add("error", "unk-opcode", msg, offset=unk[0].offset, op=unk[0].op_name)
     if total != len(seg0):
-        issues.append(
-            f"{label}: disasm covers {total} bytes but seg0 is {len(seg0)} " f"(leftover {len(seg0) - total} bytes)"
+        fatal(
+            "instruction-coverage",
+            f"{label}: disasm covers {total} bytes but seg0 is {len(seg0)} "
+            f"(leftover {len(seg0) - total} bytes)",
         )
 
     # 2) 符号引用越界
@@ -105,13 +121,16 @@ def verify_fas(
         if i.op_name in SYM_REF_OPS and len(ops) >= 1:
             idx = ops[0]
             if not 0 <= idx < sym_limit:
-                issues.append(
-                    f"{label}: {i.op_name} @{i.offset:05x} operand {idx} " f"out of gvar range [0,{sym_limit})"
+                msg = (
+                    f"{label}: {i.op_name} @{i.offset:05x} operand {idx} "
+                    f"out of gvar range [0,{sym_limit})"
                 )
+                add("error", "symbol-out-of-range", msg, offset=i.offset, op=i.op_name)
         elif i.op_name in SUBR_OPS and len(ops) >= 2:
             idx = ops[1]
             if not 0 <= idx < sym_limit:
-                issues.append(f"{label}: {i.op_name} @{i.offset:05x} sym idx {idx} " f"out of range [0,{sym_limit})")
+                msg = f"{label}: {i.op_name} @{i.offset:05x} sym idx {idx} out of range [0,{sym_limit})"
+                add("error", "symbol-out-of-range", msg, offset=i.offset, op=i.op_name)
 
     # 3) 局部变量索引（warning：DEFUN 头 argc 编码不含 `/ 局部变量` 槽，
     #    无法可靠推断帧大小，仅当明显超界时提示）
@@ -122,10 +141,11 @@ def verify_fas(
         elif i.op_name in LOCAL_OPS and len(getattr(i, "operands", None) or []) >= 1:
             idx = i.operands[0]
             if cur_locals is not None and not 0 <= idx < cur_locals:
-                warnings.append(
+                msg = (
                     f"{label}: {i.op_name} @{i.offset:05x} local {idx} "
                     f"beyond DEFUN header argc {cur_locals} (may be /locals slot)"
                 )
+                add("warning", "local-index", msg, offset=i.offset, op=i.op_name)
 
     # 4) seg1 可重建 gvar 表（符号引用依据；seg1 为明文资源流）
     try:
@@ -134,11 +154,37 @@ def verify_fas(
         rg, fg = build_mvar_tables(seg1, nsyms)
         # gvar 表全空说明资源段结构异常（正常应含 SYMBOL/STRING/FUNC 项）
         if not any(v is not None for v in rg) and not any(v is not None for v in fg):
-            issues.append(f"{label}: seg1 gvar tables both empty (resource stream invalid)")
+            fatal("resource-stream", f"{label}: seg1 gvar tables both empty (resource stream invalid)")
     except Exception as e:  # noqa: BLE001
-        issues.append(f"{label}: seg1 gvar rebuild failed: {e}")
+        fatal("resource-stream", f"{label}: seg1 gvar rebuild failed: {e}")
 
-    return not issues, issues + [f"WARN {w}" for w in warnings]
+    ok = not any(f["severity"] == "error" for f in findings)
+    return ok, findings
+
+
+def verify_fas(
+    seg0: bytes,
+    seg1: bytes,
+    nsyms: int,
+    label: str = "output",
+) -> Tuple[bool, List[str]]:
+    """验证编译产物。返回 (ok, issues)。
+
+    ``seg1`` 应为**明文**资源流（`ResourceBuilder.build()` 返回值；
+    加密发生在 FasWriter.write 阶段），内部直接重建 gvar 表。
+
+    ``ok`` 为 False 表示**致命**问题（UNK 误解析 / 符号引用越界 /
+    指令流覆盖不全 / 资源段损坏），这类问题会直接导致 CAD 加载访问
+    冲突 0xC0000005，须阻断编译。局部变量索引越界仅记为 warning
+    （CAD 帧分配含 `/ 局部变量`，DEFUN 头 argc 编码无法完整推断）。
+
+    结构化消费方可用 :func:`verify_fas_detailed` 获取带 severity/code/offset
+    的条目；本函数保持 ``(ok, issues)`` 兼容接口，warning 以 ``WARN `` 前缀标出。
+    """
+    ok, findings = verify_fas_detailed(seg0, seg1, nsyms, label=label)
+    issues: List[str] = [f["message"] for f in findings if f["severity"] == "error"]
+    issues.extend(f"WARN {f['message']}" for f in findings if f["severity"] == "warning")
+    return ok, issues
 
 
 def run_verify(seg0: bytes, seg1: bytes, nsyms: int, label: str = "output") -> bool:

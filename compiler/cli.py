@@ -389,9 +389,18 @@ def main():
     p_check = sub.add_parser(
         "check",
         aliases=["verify"],
-        help="Check .lsp/.fas/.zelx/.vlx (validate + bytecode verification)",
+        help="Check .lsp/.fas/.zelx/.vlx (validate + bytecode verification; 'verify' is an alias)",
+        description=(
+            "Safety gate for .lsp/.fas/.zelx/.vlx: validate source / run verify_fas on "
+            "bytecode and VLX members; print fatal errors and warnings. "
+            "Exit 0=pass, 1=verification failure, 2=usage/IO error."
+        ),
     )
-    p_check.add_argument("paths", nargs="+", help="input files (.lsp/.fas/.zelx/.vlx)")
+    p_check.add_argument(
+        "paths",
+        nargs="+",
+        help="input files (.lsp/.fas/.zelx/.vlx); .vlx members are verified individually",
+    )
     p_check.add_argument(
         "--json",
         dest="json_out",
@@ -879,6 +888,7 @@ def main():
             strict=args.strict,
             report_path=args.report,
             encoding=args.encoding,
+            command=args.command,
         )
 
     if args.command == "run":

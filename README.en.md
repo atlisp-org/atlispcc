@@ -127,7 +127,7 @@ atlispcc decompile <input.fas> [output.lsp]                      # FAS → Lisp 
 atlispcc disasm <input.fas> [output.lasm]                        # FAS → bytecode listing
 atlispcc asm <input.lasm> [output.fas]                           # .lasm → FAS
 atlispcc validate <input.lsp>                                    # validate syntax
-atlispcc check|verify <paths...> [--json] [--sarif] [--strict]   # source/artifact safety gate
+atlispcc verify|check <paths...> [--json] [--sarif] [--strict]  # source/artifact safety gate (verify alias)
 atlispcc run <file.lsp|file.fas...> [--eval EXPR] [--print]      # headless run (.lsp=SBCL engine, .fas=FAS VM)
 atlispcc test <files|dirs...> [--json] [--stop-on-error]         # headless tests (assert*, .fas via VM)
 atlispcc vm <file.fas|.zelx|.vlx> [--eval EXPR] [--print] [--diff SOURCE] [--json]  # direct FAS bytecode VM / source diff
@@ -333,11 +333,18 @@ atlispcc check app.lsp --strict       # warnings become failures
   `possibly-unbound-variable`, `unused-variable`, `duplicate-definition`,
   `dangerous-call/command`);
 - `.fas`: `verify_fas` (empty modules are valid); `.zelx`: recover to FAS then verify;
-  `.vlx`: structure check + every FAS member verified;
+  `.vlx`: structure check + every FAS member verified (member results appear in
+  `info.members` as well as top-level `errors`/`warnings`);
 - wide-format detection matches the compiler (`nsyms > 256` or symbol slots > 256);
-- text / JSON (`warning_details`/`error_details` with positions) / SARIF 2.1.0
-  (`physicalLocation.region` with real `startLine/startColumn/endLine/endColumn`);
-  `--strict` upgrades warnings to failures.
+- text / JSON (`warning_details`/`error_details` carry source positions or bytecode
+  `offset`/`op` plus a diagnostic `code`, e.g. `unk-opcode`, `symbol-out-of-range`,
+  `local-index`) / SARIF 2.1.0 (`physicalLocation.region` with real
+  `startLine/startColumn/endLine/endColumn`; bytecode issues expose
+  `properties.byteOffset`/`opcode`);
+- exit codes: `0` pass, `1` fatal verification issue (`--strict` also fails on
+  warnings), `2` usage/IO error (missing file, unsupported extension, read failure);
+- `verify` is an alias of `check`; the JSON `command` field records the invoked
+  subcommand; `--strict` upgrades warnings to failures.
 
 ### run / test — headless execution (SBCL engine + FAS VM)
 
