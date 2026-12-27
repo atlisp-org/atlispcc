@@ -212,34 +212,67 @@ def _split_module_code(fas) -> bytes:
     return data[idx + 1:] if idx >= 0 else b""
 
 
-def _stack_effect(inst) -> int:
+def _stack_effect(inst, let_binders: Optional[Set[Tuple[str, int]]] = None) -> int:
     """Net stack delta of one module-code instruction (linear code only)."""
     name = inst.op_name
-    if name in _PUSH_OPS:
+    if name in ("PUSH_G", "PUSH_G_ALT", "PUSH_VALUE", "PUSH_INT8", "PUSH_INT32",
+                "PUSH_REAL", "PUSH_NIL", "PUSH_T", "GET_LOCAL", "GET_LOCAL_WIDE",
+                "DUP"):
         return 1
-    if name in _POP_OPS:
+    if name in ("POP", "SETQ_G", "SET_LOCAL"):
         return -1
+    # Unary ops pop one and push one (net zero); CLEAR_LOCAL only clears a slot.
+    if name in ("CAR", "CDR", "NOT", "ATOM", "INC", "DEC",
+                "CLEAR_LOCAL", "CLEAR_ARGS"):
+        return 0
     if name in _ARITH_OPS or name == "CONS":
         return -1
     if name in ("BUILD_LIST", "BUILD_LIST_ALT"):
         return 1 - int(inst.operands[0])
-    if name in ("USUBR", "FUNC"):
+    if name == "USUBR":
+        if let_binders and len(inst.operands) >= 2:
+            if (name, int(inst.operands[1])) in let_binders:
+                return -1
         return 1 - int(inst.operands[0])
-    if name == "NIL":
-        return 0
-    if name in ("GET_LOCAL", "GET_LOCAL_WIDE", "PUSH_G", "PUSH_G_ALT", "PUSH_VALUE",
-                "PUSH_INT8", "PUSH_INT32", "PUSH_REAL", "PUSH_NIL", "PUSH_T",
-                "DUP", "CAR", "CDR", "NOT", "ATOM", "INC", "DEC"):
-        return 1
-    if name in ("SET_LOCAL", "CLEAR_LOCAL"):
-        return -1
+    if name == "FUNC":
+        if let_binders and len(inst.operands) >= 2:
+            if (name, int(inst.operands[1])) in let_binders:
+                return -1
+        return 1 - int(inst.operands[0])
+    if name == "INIT_ARGS":
+        total = int(inst.operands[0]) if inst.operands else 0
+        pairs = max(0, (total - 1) // 2) if total % 2 == 1 else max(0, total // 2)
+        return -2 * pairs
     if name == "EVAL":
-        return 1 - int(inst.operands[0])
-    if name in ("CLEAR_ARGS", "INIT_ARGS", "NOP", "NIL", "JUMP", "JUMP_ALT"):
+        # CALL/EVAL marker: pops the callable and argc args, pushes a result.
+        # LET marker (`EVAL 0, 7`) is a no-op on an empty stack -> net 0.
+        return -int(inst.operands[0])
+    if name in ("NOP", "NIL", "JUMP", "JUMP_ALT"):
         return 0
     if name in _CONTROL_FLOW_OPS:
         return -1
     raise ValueError(f"unsupported opcode in top-level code: {name}")
+
+
+def _find_let_binders(insts) -> Set[Tuple[str, int]]:
+    """USUBR/FUNC argc=1 calls used as LET binders.
+
+    LET lowering emits ``<value>; USUBR(1, var-slot); EVAL``.  The target is a
+    variable symbol (also referenced by PUSH_VALUE/SETQ_G), not a function.
+    Modelling these binders as consuming the pushed binding value keeps linear
+    stack accounting exact (the compiler emits no DUP here).
+    """
+    used_vars: Set[int] = set()
+    for inst, _off in insts:
+        if inst.op_name in ("PUSH_VALUE", "SETQ_G") and inst.operands:
+            if inst.size >= 3:
+                used_vars.add(int(inst.operands[0]))
+    binders: Set[Tuple[str, int]] = set()
+    for inst, _off in insts:
+        if inst.op_name in ("USUBR", "FUNC") and len(inst.operands) >= 2:
+            if int(inst.operands[0]) == 1 and int(inst.operands[1]) in used_vars:
+                binders.add((inst.op_name, int(inst.operands[1])))
+    return binders
 
 
 def _is_registration_start(insts, i) -> bool:
@@ -249,16 +282,66 @@ def _is_registration_start(insts, i) -> bool:
         and insts[i].op_name == "JUMP"
         and insts[i].operands
         and insts[i].operands[0] == 0
-        and insts[i + 1].op_name == "PUSH_G"
+        and insts[i + 1].op_name in ("PUSH_G", "PUSH_G_ALT")
         and insts[i + 2].op_name == "SETQ_G"
     )
+
+
+def _registration_group_end(insts, i) -> Optional[int]:
+    """Return the index just past a registration group starting at ``i``.
+
+    Handles normal groups (``JUMP 0; PUSH_G b; SETQ_G c; [PUSH_G c; POP]``)
+    and command groups (with ``PUSH_G c; USUBR(1, vl-ACAD-defun); PUSH_NIL;
+    POP; PUSH_G c; [POP]``).  The trailing ``PUSH_G 1`` tail marker before
+    ``END_DEFUN`` is consumed as part of the group too.
+    """
+    if not _is_registration_start(insts, i):
+        return None
+    j = i + 1
+    # PUSH_G b
+    j += 1
+    # SETQ_G c
+    if j >= len(insts) or insts[j].op_name != "SETQ_G" or not insts[j].operands:
+        return None
+    c = int(insts[j].operands[0])
+    j += 1
+    if (
+        j < len(insts)
+        and insts[j].op_name in ("PUSH_G", "PUSH_G_ALT")
+        and insts[j].operands
+        and int(insts[j].operands[0]) == c
+    ):
+        j += 1
+        if j < len(insts) and insts[j].op_name in ("USUBR", "FUNC"):
+            # Command registration: PUSH_G c; USUBR(1, vl-ACAD-defun);
+            # [PUSH_NIL]; POP; PUSH_G c; [POP].  Note that with
+            # short_subr=False the disassembler folds the following PUSH_NIL
+            # (0x01) into the 5-byte USUBR operand, leaving POP next.
+            j += 1
+            if j < len(insts) and insts[j].op_name in ("NIL", "PUSH_NIL"):
+                j += 1
+            if j < len(insts) and insts[j].op_name == "POP":
+                j += 1
+            if (
+                j < len(insts)
+                and insts[j].op_name in ("PUSH_G", "PUSH_G_ALT")
+                and insts[j].operands
+                and int(insts[j].operands[0]) == c
+            ):
+                j += 1
+                if j < len(insts) and insts[j].op_name == "POP":
+                    j += 1
+        elif j < len(insts) and insts[j].op_name == "POP":
+            j += 1
+    return j
 
 
 def _extract_module_top(fas) -> Tuple[bytes, List]:
     """Split a module code into ``(top_level_bytes, top_level_instructions)``.
 
-    Raises ``ValueError`` for module code that cannot be merged safely
-    (nested defun, jumps, let/locals, commands are rejected by the caller).
+    Registration groups (normal and command ``vl-ACAD-defun`` groups) are
+    stripped; top-level statements (including if/while/cond/let/foreach) are
+    retained in order.  Nested DEFUN forms are still rejected.
     """
     mc = _split_module_code(fas)
     if not mc:
@@ -282,16 +365,9 @@ def _extract_module_top(fas) -> Tuple[bytes, List]:
         inst = insts[i]
         if inst.op_name == "END_DEFUN":
             break
-        if _is_registration_start(insts, i):
-            i += 3
-            # optional `PUSH_G <c>; POP` (or the final `PUSH_G 1; END_DEFUN`)
-            if i < len(insts) and insts[i].op_name == "PUSH_G":
-                if i + 1 < len(insts) and insts[i + 1].op_name == "POP":
-                    i += 2
-                elif i + 1 < len(insts) and insts[i + 1].op_name == "END_DEFUN":
-                    i += 1
-                else:
-                    i += 1
+        reg_end = _registration_group_end(insts, i)
+        if reg_end is not None:
+            i = reg_end
             continue
         if inst.op_name in _MODULE_UNSUPPORTED:
             raise ValueError(f"module code uses unsupported {inst.op_name}")
@@ -305,9 +381,10 @@ def _extract_module_top(fas) -> Tuple[bytes, List]:
 
 def _balance_bytes(insts) -> bytes:
     """Trailing POPs needed to keep the top-level block stack-neutral."""
+    binders = _find_let_binders(insts)
     depth = 0
     for inst, _off in insts:
-        depth += _stack_effect(inst)
+        depth += _stack_effect(inst, binders)
         if depth < 0:
             raise ValueError(f"stack underflow at {inst.op_name}")
     return b"\x0a" * depth
@@ -319,7 +396,8 @@ def _remap_module_top(
     """Rewrite top-level gvar/function slots into the merged module table.
 
     Branch relative offsets are relocated from the extracted module offsets to
-    the new concatenated offsets (control flow if/while/cond/let supported).
+    the new concatenated offsets (control flow if/while/cond/let/foreach
+    supported).  Local slots (GET_LOCAL/SET_LOCAL/CLEAR_LOCAL) stay untouched.
     """
     from asm.opcodes import encode_op_s16, encode_usubr3, encode_func3
 
@@ -350,14 +428,15 @@ def _remap_module_top(
         # all rewritten instructions in this block have stable sizes except
         # USUBR/FUNC which we encode in the same width as the original
         if name in _BRANCH_OPS:
-            rel = int(inst.operands[0]) if inst.operands else 0
-            target_old = inst.offset + inst.size + rel
-            target_new = map_target(target_old)
-            new_rel = target_new - (len(out) + inst.size)
-            if inst.size == 5:
-                out += encode_op_s32(inst.opcode, new_rel)
-            elif inst.size == 3:
-                out += encode_op_s16(inst.opcode, new_rel)
+            if inst.size == 5 or inst.size == 3:
+                rel = int(inst.operands[0]) if inst.operands else 0
+                target_old = inst.offset + inst.size + rel
+                target_new = map_target(target_old)
+                new_rel = target_new - (len(out) + inst.size)
+                if inst.size == 5:
+                    out += encode_op_s32(inst.opcode, new_rel)
+                else:
+                    out += encode_op_s16(inst.opcode, new_rel)
             else:
                 # unknown branch width: preserve raw bytes
                 out += top[off : off + inst.size]
@@ -400,12 +479,14 @@ def _build_module_code_with_top(
     merged_map: Dict[str, int],
     top_level: bytes,
 ) -> bytes:
-    """Rebuild the module code with one registration block + top-level bytes.
+    """Rebuild module code with registration groups + top-level bytes.
 
-    Mirrors the compiler's layout for a mixed unit:
-    ``DEFUN头; PUSH_G <注册数+1>; POP; [每函数注册组]; <顶层语句>; PUSH_G 1; END``
-    (top-level statements run after registration, so they may call any merged
-    function; their relative order is preserved).
+    Mirrors the compiler layout for a mixed unit:
+    ``DEFUN; PUSH_G <reg+1>; POP; [registration groups]; <top>; tail; END``.
+    Command functions (``c:``) get the CAD ``vl-ACAD-defun`` registration
+    group (``PUSH_G c; USUBR(1, vl-ACAD-defun); PUSH_NIL; POP; PUSH_G c``).
+    Top-level statements run after all registrations so they may call any
+    merged function; their relative order is preserved.
     """
     out = bytearray(b"\x14\x01\x00\x00\x00")
     if n_funcs == 0:
@@ -413,24 +494,50 @@ def _build_module_code_with_top(
         out += b"\x16"
         return bytes(out)
 
+    def _lookup(name: str) -> Optional[int]:
+        val = merged_map.get(str(name))
+        if val is None:
+            val = merged_map.get(str(name).upper())
+        return val
+
     reg_count = len(merged_map)
     top_count = reg_count - n_funcs
+    has_top = bool(top_level)
+    has_cmd = any(str(f).lower().startswith("c:") for f in func_order)
+    vl_slot = _lookup("vl-ACAD-defun") if has_cmd else None
+    if has_cmd and vl_slot is None:
+        raise ValueError(
+            "command function requires 'vl-ACAD-defun' in merged module table"
+        )
+
     # Placeholder: PUSH_G <module registration count + 1>; POP
     out += b"\x09" + struct.pack("<H", reg_count + 1) + b"\x0a"
     for i, fname in enumerate(func_order):
-        c = merged_map.get(str(fname)) or merged_map.get(str(fname).upper())
+        c = _lookup(fname)
         if c is None:
             raise ValueError(f"function {fname!r} missing from merged module table")
         b = 2 * n_funcs + top_count + 1 - i
+        is_cmd = str(fname).lower().startswith("c:")
         out += b"\x57\x00\x00\x00\x00"
         out += b"\x09" + struct.pack("<H", b) + b"\x06" + struct.pack("<H", c)
-        if i < n_funcs - 1:
+        if is_cmd:
+            out += b"\x09" + struct.pack("<H", c)
+            # 4-byte CAD module USUBR(1, vl-ACAD-defun) + PUSH_NIL; POP
+            out += b"\x35\x01" + struct.pack("<H", vl_slot)
+            out += b"\x01\x0a"
+            out += b"\x09" + struct.pack("<H", c)
+            if i < n_funcs - 1 or has_top:
+                out += b"\x0a"
+        elif i < n_funcs - 1 or has_top:
             out += b"\x09" + struct.pack("<H", c) + b"\x0a"
-        else:
-            out += top_level
-            out += b"\x09\x01\x00\x16"
+        if i == n_funcs - 1:
+            if has_top:
+                out += top_level
+                out += b"\x09\x01\x00"
+            elif not is_cmd:
+                out += b"\x09\x01\x00"
+    out += b"\x16"
     return bytes(out)
-
 
 def _data_items_of(fas) -> List[Tuple]:
     """按注册顺序提取符号槽条目（CAD 紧凑格式下直接用 symbol_slots）。"""
@@ -554,6 +661,11 @@ def link_fas(input_paths: List[str], output_path: str, verbose: bool = False,
             _func_order.append(fname)
             symtab.get_or_add(fname)
     _func_names = set(_func_order)
+    _has_cmds = any(str(f).lower().startswith("c:")
+                    for f, _ in global_func_catalog)
+    # Merge-top-level command units: ResourceBuilder inserts the
+    # `56 vl-ACAD-defun` module slot itself when commands=1.
+    _resource_commands = 1 if (_has_cmds and merge_top_level) else 0
 
     # 顶层表达式用到的符号/字符串必须进入**模块注册段**（模块代码按该表
     # 编址）。只合顶层时启用；纯函数链接保持原有布局（golden 字节不变）。
@@ -572,6 +684,9 @@ def link_fas(input_paths: List[str], output_path: str, verbose: bool = False,
                     _type_map[_key] = (_t, str(_v))
             for _sym in build_module_gvar_map(_fas.sec2_data):
                 if _sym in _file_funcs_upper or _sym in _seen_top:
+                    continue
+                if _resource_commands and _sym.upper() == "VL-ACAD-DEFUN":
+                    # ResourceBuilder inserts this slot before the first c: cmd.
                     continue
                 _seen_top.add(_sym)
                 _top_symbols.append(_type_map.get(_sym, ("SYMBOL", _sym)))
@@ -702,7 +817,7 @@ def link_fas(input_paths: List[str], output_path: str, verbose: bool = False,
     _pre_module_code = build_module_code(len(_pre_func_offsets))
     _pre_sec1 = ResourceBuilder(symtab, encoding=encoding).build(
         _pre_func_offsets, module_code=_pre_module_code, stub_format=True,
-        top_level_count=_top_symbol_count,
+        top_level_count=_top_symbol_count, commands=_resource_commands,
     )
     # 模块注册表（符号名 → gvar 槽）：模块代码里的槽引用按此表编址。
     # 顶层表达式的符号已在 symtab 中（global_data），所以该表在最终 seg1 中不变。
@@ -994,7 +1109,7 @@ def link_fas(input_paths: List[str], output_path: str, verbose: bool = False,
             "(pass --merge-top-level to merge them)"
         )
 
-    if merged_top:
+    if merged_top or (_has_cmds and merge_top_level):
         module_code = _build_module_code_with_top(
             len(func_offsets),
             [f for f, _ in global_func_catalog],
@@ -1007,7 +1122,8 @@ def link_fas(input_paths: List[str], output_path: str, verbose: bool = False,
     nsyms = max(1, len(symtab.entries) - len(func_offsets) - (_top_symbol_count if merge_top_level else 0) + 1)
     seg1 = resource.build(func_offsets, module_code=module_code,
                           total_size=len(seg0) + 1, stub_format=True,
-                          top_level_count=_top_symbol_count)
+                          top_level_count=_top_symbol_count,
+                          commands=_resource_commands)
     # items 与 CAD 编译器一致：2 * 模块注册数 + 2。CAD 加载时按 items 处理
     # GVARINIT，偏小会遗漏函数注册（实测 2 函数 → 6，而 count_resource_records
     # 仅 4）。合并顶层表达式时 count_resource_records 会更大，max 兜底。

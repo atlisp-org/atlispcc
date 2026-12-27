@@ -1190,29 +1190,27 @@ class FasVM:
         if not hasattr(self, "_frame_added"):
             self._frame_added = []
 
-        # pre-scan function for LET binding symbols: unknown USUBR(1, sym)
-        # where sym is also referenced via PUSH_VALUE/SETQ_G in the function.
+        # pre-scan for LET binding symbols: unknown USUBR(1, sym) where sym is
+        # also referenced via PUSH_VALUE/SETQ_G in the same code stream.  Run
+        # for both function bodies and seg1 module-code top-level expressions.
         let_binders: set = set()
-        if function_info is not None:
-            used_vars: set = set()
-            for ins in instructions:
-                if ins.op_name in ("PUSH_VALUE", "SETQ_G") and ins.operands and ins.size >= 3:
-                    nm = decoder.symbol_name(ins.operands[0], module=module)
-                    if nm:
-                        used_vars.add(nm.upper())
-            for idx_ins, ins in enumerate(instructions):
-                if ins.op_name in ("USUBR", "FUNC") and len(ins.operands) >= 2:
-                    if int(ins.operands[0]) == 1:
-                        target = decoder.callable_name_or_value(ins.operands[1], module=module)
-                        tname = (
-                            target.name
-                            if isinstance(target, LSymbol)
-                            else (target if isinstance(target, str) else None)
-                        )
-                        if tname and tname.upper() in used_vars:
-                            low = tname.lower()
-                            if low not in self.functions and low not in self._builtins:
-                                let_binders.add(idx_ins)
+        used_vars: set = set()
+        for ins in instructions:
+            if ins.op_name in ("PUSH_VALUE", "SETQ_G") and ins.operands and ins.size >= 3:
+                nm = decoder.symbol_name(ins.operands[0], module=module)
+                if nm:
+                    used_vars.add(nm.upper())
+        for idx_ins, ins in enumerate(instructions):
+            if ins.op_name in ("USUBR", "FUNC") and len(ins.operands) >= 2:
+                if int(ins.operands[0]) == 1:
+                    target = decoder.callable_name_or_value(ins.operands[1], module=module)
+                    tname = (
+                        target.name if isinstance(target, LSymbol) else (target if isinstance(target, str) else None)
+                    )
+                    if tname and tname.upper() in used_vars:
+                        low = tname.lower()
+                        if low not in self.functions and low not in self._builtins:
+                            let_binders.add(idx_ins)
 
         repeat_cmp_idxs: set = set()
         for _i in range(len(instructions) - 1):
