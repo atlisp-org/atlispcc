@@ -12,6 +12,7 @@ venv/
 !tests/*.fas
 !samples/*.fas
 !samples/zelx-reversing/*.fas
+*.vlx
 *.split/
 *.analysis.json
 dist/
