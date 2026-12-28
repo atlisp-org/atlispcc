@@ -15,7 +15,7 @@
 (defparameter *special-forms*
   (mapcar #'al-int
           '("QUOTE" "FUNCTION" "IF" "WHILE" "FOREACH" "REPEAT" "COND"
-            "PROGN" "SETQ" "LET" "AND" "OR" "DEFUN"))
+            "PROGN" "SETQ" "LET" "AND" "OR" "DEFUN" "LAMBDA"))
   "特殊形式（不求值所有参数）符号集。")
 
 (defun special-form-p (sym) (member sym *special-forms* :test #'eq))
@@ -41,11 +41,54 @@
     ((eq sym *t-sym*) t)
     (t (al-value sym))))
 
+;;; ── 异常语义（*error* / vl-catch-all-*）─────────────────────────────────
+
+(defvar *in-error-handler* nil
+  "防止 *error* 处理函数自身出错时无限递归。")
+
+(defun al-current-error-handler ()
+  "取当前有效的 *error* 处理函数。
+   动态绑定存在时以绑定值为准（绑定 nil 表示抑制）；否则优先全局变量绑定，
+   再查全局函数定义/内建（defun *error* 注册在函数表而非变量表）。"
+  (let* ((sym (al-int "*ERROR*"))
+         (stack (gethash sym *dyn-bindings*)))
+    (if stack
+        (let ((v (car stack)))
+          (cond ((or (fn-p v) (subr-p v)) v)
+                ((and v (symbolp v))
+                 (or (al-lookup-fn v) (gethash v *builtin-table*)))
+                (t nil)))
+        (multiple-value-bind (v bound) (gethash sym *global-vals*)
+          (if bound
+              (cond ((or (fn-p v) (subr-p v)) v)
+                    ((and v (symbolp v))
+                     (or (al-lookup-fn v) (gethash v *builtin-table*)))
+                    (t nil))
+              (or (al-lookup-fn sym) (gethash sym *builtin-table*)))))))
+
+(defun al-invoke-error-handler (condition)
+  "在未捕获错误发生时调用 *error* 处理函数（处理函数自身出错则吞掉）。"
+  (unless *in-error-handler*
+    (let ((handler (al-current-error-handler)))
+      (when handler
+        (let ((*in-error-handler* t))
+          (handler-case
+              (al-call handler
+                       (list (if (stringp condition)
+                                 condition
+                                 (format nil "~a" condition))))
+            (error () nil)))))))
+
 (defun al-eval-source (source)
-  "解析并顺序求值整个源码，返回最后一个形式的值。"
-  (let ((last nil))
-    (dolist (f (al-read-source source) last)
-      (setf last (al-eval-form f)))))
+  "解析并顺序求值整个源码，返回最后一个形式的值。
+   未捕获错误触发 *error* 处理函数后继续向上抛出。"
+  (handler-case
+      (let ((last nil))
+        (dolist (f (al-read-source source) last)
+          (setf last (al-eval-form f))))
+    (error (e)
+      (al-invoke-error-handler e)
+      (error e))))
 
 (defun al-eval-forms (forms)
   "顺序求值 forms，返回最后一个值（空 → nil）。"
@@ -142,7 +185,8 @@
     (al::LET (al-eval-let args))
     (al::AND (al-eval-and args))
     (al::OR (al-eval-or args))
-    (al::DEFUN (al-eval-defun args))))
+    (al::DEFUN (al-eval-defun args))
+    (al::LAMBDA (al-lambda-form->fn (cons *lambda-sym* args)))))
 
 (defun al-eval-if (args)
   (if (al-eval-form (nth 0 args))

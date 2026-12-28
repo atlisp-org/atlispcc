@@ -4,16 +4,21 @@
 (defvar *load-exit-code* 0)
 
 (defun al-run-file (path)
-  "加载并顺序执行 AutoLISP 文件，返回最后一个顶层形式的值。"
-  (let ((last nil)
-        (lines '()))
-    (with-open-file (s path :direction :input :external-format :utf-8)
-      (loop for line = (read-line s nil :eof)
-            until (eq line :eof)
-            do (push line lines)))
-    (let ((content (format nil "~{~a~^~%~}" (nreverse lines))))
-      (dolist (f (al-read-source content) last)
-        (setf last (al-eval-form f))))))
+  "加载并顺序执行 AutoLISP 文件，返回最后一个顶层形式的值。
+   未捕获错误触发 *error* 处理函数后继续向上抛出。"
+  (handler-case
+      (let ((last nil)
+            (lines '()))
+        (with-open-file (s path :direction :input :external-format :utf-8)
+          (loop for line = (read-line s nil :eof)
+                until (eq line :eof)
+                do (push line lines)))
+        (let ((content (format nil "~{~a~^~%~}" (nreverse lines))))
+          (dolist (f (al-read-source content) last)
+            (setf last (al-eval-form f)))))
+    (error (e)
+      (al-invoke-error-handler e)
+      (error e))))
 
 (defun al-repl ()
   "简单 REPL。"
@@ -29,8 +34,12 @@
             (dolist (f forms)
               (handler-case (progn (let ((v (al-eval-form f)))
                                      (al-print v) (terpri)))
-                (error (e) (format t "~&! ~a~%" e))))))
-      (error (e) (format t "~&! ~a~%" e)))))
+                (error (e)
+                  (al-invoke-error-handler e)
+                  (format t "~&! ~a~%" e))))))
+      (error (e)
+        (al-invoke-error-handler e)
+        (format t "~&! ~a~%" e)))))
 
 (defun al-message (format-string &rest args)
   (apply #'format *standard-output* format-string args))
