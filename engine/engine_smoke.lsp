@@ -74,4 +74,34 @@
 ;; list / append / reverse
 (smoke-report "S17" (reverse (append (quote (1 2)) (quote (3 4)))) (list 4 3 2 1))
 
+
+;; VLISP 层内建 / 异常语义 / wcmatch（P2-3）
+(smoke-report "S18" (vl-string-translate "`;$" "" "a`b;c") "abc")
+(smoke-report "S19"
+              (list (vl-string-elt "abc" 1)
+                    (vl-string-position 99 "abcde")
+                    (vl-string-position 97 "abaca" 0 T))
+              (list 98 2 4))
+(smoke-report "S20"
+              (list (vl-string-mismatch "abcdef" "abcxyz")
+                    (vl-string-mismatch "ABCd" "abcD" 0 0 T))
+              (list 3 4))
+(smoke-report "S21"
+              (list (vl-member-if 'numberp '(a 2 3))
+                    (vl-list-length '(1 . 2))
+                    (vl-consp '(1 2)))
+              (list '(2 3) nil T))
+(smoke-report "S22"
+              (list (wcmatch "abc123" "abc###")
+                    (wcmatch "aZc" "a[~a-z]c")
+                    (wcmatch "HTTP://x" "HTTP://*,HTTPS://*")
+                    (wcmatch "ABC" "abc"))
+              (list T T T nil))
+(smoke-report "S23"
+              (list (vl-catch-all-error-p (vl-catch-all-apply '/ '(1 0)))
+                    (vl-catch-all-apply '+ '(1 2 3)))
+              (list T 6))
+(smoke-report "S24" (list (strcase "abc") (strcase "ABC" t)) (list "ABC" "abc"))
+(smoke-report "S25" (funcall '(lambda (x) (* x 2)) 21) 42)
+
 (princ "SMOKE-DONE") (terpri)

@@ -117,7 +117,7 @@ def _check_lsp(path: str, encoding: str = "ansi") -> Dict[str, Any]:
 
     if not errors:
         from compiler.compile_cmd import cmd_compile
-        from compiler.fas_verify import verify_fas
+        from compiler.fas_verify import verify_fas_detailed
         from decompiler.fas4_decompiler import Fas4Parser
 
         tmpdir = tempfile.mkdtemp(prefix="atlispcc_check_")
@@ -127,15 +127,19 @@ def _check_lsp(path: str, encoding: str = "ansi") -> Dict[str, Any]:
             with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
                 cmd_compile(path, out, encoding=encoding, verify=False)
             fas = Fas4Parser().parse(out)
-            ok, issues = verify_fas(
+            ok, findings = verify_fas_detailed(
                 fas.bytecode,
                 fas.sec2_data,
                 fas.nsyms,
                 label=os.path.basename(path),
             )
-            verr, vwarn = _split_issues(issues)
-            result["errors"].extend(verr)
-            result["warnings"].extend(vwarn)
+            for finding in findings:
+                if finding["severity"] == "error":
+                    result["errors"].append(finding["message"])
+                    result["error_details"].append(finding)
+                else:
+                    result["warnings"].append(finding["message"])
+                    result["warning_details"].append(finding)
             result["info"] = {
                 "nsyms": fas.nsyms,
                 "seg0_bytes": len(fas.bytecode),
@@ -167,8 +171,13 @@ def _check_lsp(path: str, encoding: str = "ansi") -> Dict[str, Any]:
     return result
 
 
+def _detail_from_issue(message: str, code: str = "verification") -> Dict[str, Any]:
+    """把非结构化问题文本包装为诊断条目（无位置信息时）。"""
+    return {"message": message, "code": code, "severity": "error"}
+
+
 def _check_fas_file(path: str, label: Optional[str] = None) -> Dict[str, Any]:
-    from compiler.fas_verify import verify_fas
+    from compiler.fas_verify import verify_fas_detailed
     from decompiler.fas4_decompiler import Fas4Parser
 
     name = label or os.path.basename(path)
@@ -178,22 +187,31 @@ def _check_fas_file(path: str, label: Optional[str] = None) -> Dict[str, Any]:
         "ok": False,
         "errors": [],
         "warnings": [],
+        "error_details": [],
+        "warning_details": [],
         "info": {},
     }
     try:
         fas = Fas4Parser().parse(path)
     except Exception as exc:  # noqa: BLE001 - malformed input is a check failure
-        result["errors"].append(f"{name}: {type(exc).__name__}: {exc}")
+        msg = f"{name}: {type(exc).__name__}: {exc}"
+        result["errors"].append(msg)
+        result["error_details"].append(_detail_from_issue(msg, "parse-error"))
         return result
-    ok, issues = verify_fas(fas.bytecode, fas.sec2_data, fas.nsyms, label=name)
-    err, warn = _split_issues(issues)
-    result["errors"].extend(err)
-    result["warnings"].extend(warn)
+    ok, findings = verify_fas_detailed(fas.bytecode, fas.sec2_data, fas.nsyms, label=name)
+    for finding in findings:
+        if finding["severity"] == "error":
+            result["errors"].append(finding["message"])
+            result["error_details"].append(finding)
+        else:
+            result["warnings"].append(finding["message"])
+            result["warning_details"].append(finding)
     result["info"] = {
         "nsyms": fas.nsyms,
         "seg0_bytes": len(fas.bytecode),
         "seg1_bytes": len(fas.sec2_data),
         "trailer": fas.crunch_date,
+        "verify_ok": ok,
     }
     result["ok"] = ok and not result["errors"]
     return result
@@ -211,12 +229,15 @@ def _check_zelx(path: str) -> Dict[str, Any]:
         res["kind"] = "zelx"
         return res
     except Exception as exc:  # noqa: BLE001
+        msg = f"{os.path.basename(path)}: {type(exc).__name__}: {exc}"
         return {
             "path": path,
             "kind": "zelx",
             "ok": False,
-            "errors": [f"{os.path.basename(path)}: {type(exc).__name__}: {exc}"],
+            "errors": [msg],
             "warnings": [],
+            "error_details": [_detail_from_issue(msg, "parse-error")],
+            "warning_details": [],
             "info": {},
         }
     finally:
@@ -242,14 +263,20 @@ def _check_vlx(path: str, encoding: str = "ansi") -> Dict[str, Any]:
         "ok": False,
         "errors": [],
         "warnings": [],
+        "error_details": [],
+        "warning_details": [],
         "info": {},
     }
     try:
         archive = read_vlx(path)
     except Exception as exc:  # noqa: BLE001
-        result["errors"].append(f"{os.path.basename(path)}: {type(exc).__name__}: {exc}")
+        msg = f"{os.path.basename(path)}: {type(exc).__name__}: {exc}"
+        result["errors"].append(msg)
+        result["error_details"].append(_detail_from_issue(msg, "vlx-structure"))
         return result
-    result["errors"].extend(verify_vlx(archive))
+    for issue in verify_vlx(archive):
+        result["errors"].append(issue)
+        result["error_details"].append(_detail_from_issue(issue, "vlx-structure"))
     members = []
     tmpdir = tempfile.mkdtemp(prefix="atlispcc_check_vlx_")
     try:
@@ -268,10 +295,20 @@ def _check_vlx(path: str, encoding: str = "ansi") -> Dict[str, Any]:
                 m_info["ok"] = sub["ok"]
                 m_info["errors"] = sub["errors"]
                 m_info["warnings"] = sub["warnings"]
-                for msg in sub["errors"]:
+                m_info["error_details"] = sub.get("error_details", [])
+                m_info["warning_details"] = sub.get("warning_details", [])
+                for msg, detail in zip(
+                    sub["errors"],
+                    sub.get("error_details") or [_detail_from_issue(m) for m in sub["errors"]],
+                ):
                     result["errors"].append(msg)
-                for msg in sub["warnings"]:
+                    result["error_details"].append(detail)
+                for msg, detail in zip(
+                    sub["warnings"],
+                    sub.get("warning_details") or [_detail_from_issue(m) for m in sub["warnings"]],
+                ):
                     result["warnings"].append(msg)
+                    result["warning_details"].append(detail)
             members.append(m_info)
         result["info"] = {
             "member_count": len(members),
@@ -292,34 +329,62 @@ def _check_vlx(path: str, encoding: str = "ansi") -> Dict[str, Any]:
     return result
 
 
+def _empty_unknown(path: str, message: str, *, io_error: bool = False, usage_error: bool = False) -> Dict[str, Any]:
+    result: Dict[str, Any] = {
+        "path": path,
+        "kind": "unknown",
+        "ok": False,
+        "errors": [message],
+        "warnings": [],
+        "error_details": [_detail_from_issue(message, "io-error" if io_error else "usage-error")],
+        "warning_details": [],
+        "info": {},
+    }
+    if io_error:
+        result["io_error"] = True
+    if usage_error:
+        result["usage_error"] = True
+    return result
+
+
 def check_file(path: str, encoding: str = "ansi") -> Dict[str, Any]:
     """检查单个文件并返回结构化结果（不抛异常；IO 问题记录在 errors）。"""
     low = path.lower()
     if not os.path.isfile(path):
-        return {
-            "path": path,
-            "kind": "unknown",
-            "ok": False,
-            "errors": [f"file not found: {path}"],
-            "warnings": [],
-            "info": {},
-        }
+        return _empty_unknown(path, f"file not found: {path}", io_error=True)
+    kind = "unknown"
     if low.endswith(".lsp"):
-        return _check_lsp(path, encoding=encoding)
-    if low.endswith(".fas"):
-        return _check_fas_file(path)
-    if low.endswith(".zelx"):
-        return _check_zelx(path)
-    if low.endswith(".vlx"):
+        kind = "lsp"
+    elif low.endswith(".fas"):
+        kind = "fas"
+    elif low.endswith(".zelx"):
+        kind = "zelx"
+    elif low.endswith(".vlx"):
+        kind = "vlx"
+    else:
+        return _empty_unknown(
+            path,
+            f"unsupported file type: {path} (expected .lsp/.fas/.zelx/.vlx)",
+            usage_error=True,
+        )
+    try:
+        if kind == "lsp":
+            return _check_lsp(path, encoding=encoding)
+        if kind == "fas":
+            return _check_fas_file(path)
+        if kind == "zelx":
+            return _check_zelx(path)
         return _check_vlx(path, encoding=encoding)
-    return {
-        "path": path,
-        "kind": "unknown",
-        "ok": False,
-        "errors": [f"unsupported file type: {path} (expected .lsp/.fas/.zelx/.vlx)"],
-        "warnings": [],
-        "info": {},
-    }
+    except OSError as exc:
+        msg = f"{os.path.basename(path)}: {type(exc).__name__}: {exc}"
+        result = _empty_unknown(path, msg, io_error=True)
+        result["kind"] = kind
+        return result
+    except Exception as exc:  # noqa: BLE001 - malformed input must not crash the gate
+        msg = f"{os.path.basename(path)}: {type(exc).__name__}: {exc}"
+        result = _empty_unknown(path, msg)
+        result["kind"] = kind
+        return result
 
 
 def _sarif(results: List[Dict[str, Any]]) -> Dict[str, Any]:
@@ -373,7 +438,12 @@ def _sarif(results: List[Dict[str, Any]]) -> Dict[str, Any]:
                     "locations": [location],
                 }
                 if detail.get("code"):
-                    item["properties"] = {"code": detail.get("code")}
+                    props: Dict[str, Any] = {"code": detail.get("code")}
+                    if detail.get("offset") is not None:
+                        props["byteOffset"] = detail.get("offset")
+                    if detail.get("op"):
+                        props["opcode"] = detail.get("op")
+                    item["properties"] = props
                     # include a rule per diagnostic code for SARIF consumers
                     code_id = f"atlispcc.{detail.get('code')}"
                     if code_id not in seen_rule_ids:
@@ -414,12 +484,18 @@ def run_check(
     strict: bool = False,
     report_path: str = "",
     encoding: str = "ansi",
+    command: str = "check",
 ) -> int:
-    """CLI 入口：检查所有输入，输出报告并返回退出码。"""
+    """CLI 入口：检查所有输入，输出报告并返回退出码。
+
+    退出码：0 通过，1 存在致命校验问题（或 ``--strict`` 下有 warning），
+    2 用法/IO 错误（文件不存在、不支持的扩展名、读取失败）。
+    """
     results = [check_file(path, encoding=encoding) for path in paths]
     n_errors = sum(len(r["errors"]) for r in results)
     n_warnings = sum(len(r["warnings"]) for r in results)
     ok = all(r["ok"] for r in results) and not (strict and n_warnings)
+    usage_io_error = any(r.get("io_error") or r.get("usage_error") for r in results)
     n_files_ok = sum(1 for r in results if r["ok"])
     summary: Dict[str, int] = {
         "files": len(results),
@@ -430,7 +506,7 @@ def run_check(
     }
     report = {
         "tool": "atlispcc",
-        "command": "check",
+        "command": command,
         "ok": ok,
         "summary": summary,
         "files": results,
@@ -460,4 +536,6 @@ def run_check(
     if report_path:
         with open(report_path, "w", encoding="utf-8") as handle:
             handle.write(json.dumps(report, indent=2, ensure_ascii=False))
+    if usage_io_error:
+        return 2
     return 0 if ok else 1

@@ -996,11 +996,14 @@ class CodeGenerator:
             # POP 丢弃，push+pop 是纯 no-op——CAD 省略整个 then 代码（实测
             # `JMP32_IFNOT; JUMP 0` 无 `01 0a`）。值上下文（分支值被使用）不省略。
             _then_const = isinstance(node.then, Symbol) and node.then.name.lower() in ("nil", "t")
+            # 立即 lambda 判定须在 then 省略分支外计算：then 为常量 nil/T 时
+            # 语句上下文会跳过发射，但 else 分支仍读取 `_then_imm` 判断是否
+            # 省略 else 常量（否则 UnboundLocalError 崩溃）。
+            _then_imm = isinstance(node.then, ListExpr) and node.then.items and isinstance(
+                node.then.items[0], LambdaNode
+            )
             if not (self._in_stmt_ctx and _then_const):
                 self._emit_expr(buf, node.then or Symbol("nil"), _tail=_then_tail)
-                _then_imm = isinstance(node.then, ListExpr) and node.then.items and isinstance(
-                    node.then.items[0], LambdaNode
-                )
                 if (
                     self._in_stmt_ctx
                     and not isinstance(

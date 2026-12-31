@@ -30,6 +30,37 @@ class Instruction:
     comment: str = ""
 
 
+class DecompileError(Exception):
+    """Raised when strict decompilation encounters lossy/unrestorable code."""
+
+
+class _ExprMeta(str):
+    """String expression carrying lightweight bytecode provenance metadata.
+
+    Used to recognize ``let`` binder calls (``USUBR/FUNC argc=1``) without
+    changing the existing string-based renderer stack semantics.
+    """
+
+    __slots__ = ("op_name", "idx", "argc", "call_name", "binder")
+
+    def __new__(
+        cls,
+        text: str,
+        op_name: str = "",
+        idx: int = -1,
+        argc: Optional[int] = None,
+        call_name: str = "",
+        binder: bool = False,
+    ):
+        obj = str.__new__(cls, text)
+        obj.op_name = op_name
+        obj.idx = idx
+        obj.argc = argc
+        obj.call_name = call_name
+        obj.binder = binder
+        return obj
+
+
 @dataclass
 class FunctionDef:
     name: str
@@ -818,6 +849,9 @@ class ControlFlowAnalyzer:
 
     def _build_from_defun_ends(self) -> List[FunctionDef]:
         functions = []
+        if not self.instructions:
+            # Pure top-level FAS: empty seg0, code lives in seg1 module code.
+            return []
         defun_ends = [idx for idx, inst in enumerate(self.instructions) if inst.op_name == "END_DEFUN"]
         if not defun_ends:
             return [FunctionDef("c:main", 0, [], [], 0, len(self.instructions) - 1, self.instructions)]
@@ -971,6 +1005,10 @@ class LispGenerator:
         self.module_gvar_table: List[Any] = []
         self._module_info_cache: Optional[Dict[str, Any]] = None
         self._module_info_scanned: bool = False
+        self.degraded_warnings: List[Dict[str, Any]] = []
+        self._degraded_seen: Set[Tuple[str, str]] = set()
+        self.strict: bool = False
+        self._known_function_names_cache: Optional[Set[str]] = None
         if self.is_stub_format:
             try:
                 from core.fas_core import build_mvar_tables
@@ -1272,7 +1310,80 @@ class LispGenerator:
                 return idx
         return len(self.fas.function_gvars)
 
-    def generate(self, functions: List[FunctionDef], filename: str) -> str:
+    def _known_function_names(self) -> Set[str]:
+        """Lower-cased names known to be functions (not let binder variables)."""
+        if self._known_function_names_cache is not None:
+            return self._known_function_names_cache
+        names: Set[str] = set()
+        names.update(str(n).lower() for n in self.BUILTIN_SYMBOLS)
+        names.update(str(n).lower() for n in self.COMMON_ARITY)
+        names.update(str(n).lower() for n in self.function_names_by_offset.values())
+        names.update(str(n).lower() for n in self.function_names_by_index.values())
+        names.update(str(n).lower() for n in self.command_candidates)
+        try:
+            from compiler.symbol_table import BUILTIN_FUNCTIONS
+
+            names.update(str(n).lower() for n in BUILTIN_FUNCTIONS)
+        except Exception:
+            pass
+        names.update(
+            {
+                "let",
+                "list",
+                "eval",
+                "set",
+                "setq",
+                "defun",
+                "defun-q",
+                "lambda",
+                "progn",
+                "if",
+                "while",
+                "foreach",
+                "repeat",
+                "cond",
+                "and",
+                "or",
+                "function",
+                "quote",
+                "vl-acad-defun",
+                "vl-load-com",
+                "princ",
+                "print",
+                "prin1",
+                "terpri",
+            }
+        )
+        self._known_function_names_cache = names
+        return names
+
+    def _is_binder_name(self, name: str) -> bool:
+        return bool(name) and name.lower() not in self._known_function_names()
+
+    def _degrade(
+        self,
+        kind: str,
+        detail: str,
+        offset: int = 0,
+        target_lines: Optional[List[str]] = None,
+        indent: int = 0,
+    ) -> None:
+        """Record an explicit decompilation degradation (never silently lossy)."""
+        key = (kind, detail)
+        if key in self._degraded_seen:
+            return
+        self._degraded_seen.add(key)
+        entry = {"kind": kind, "detail": detail, "offset": offset}
+        self.degraded_warnings.append(entry)
+        marker = f";; ;; DEGRADED: {kind}: {detail}"
+        if target_lines is not None:
+            target_lines.append(f"{'  ' * indent}{marker}")
+
+    def generate(self, functions: List[FunctionDef], filename: str, strict: Optional[bool] = None) -> str:
+        if strict is not None:
+            self.strict = bool(strict)
+        self.degraded_warnings = []
+        self._degraded_seen = set()
         # seg1 模块代码（顶层表达式）先解析，供函数可达性过滤与顶层输出复用
         module_info = self._analyze_module_code()
         module_refs = module_info.get("referenced_symbols", set()) if module_info else set()
@@ -1306,12 +1417,32 @@ class LispGenerator:
 
         # seg1 模块代码中的顶层表达式（setq/set/princ/if/while/...）作为顶层
         # 形式输出，避免 decompile/roundtrip/merge 丢失初始化代码。
+        module_bytes = self._module_code_bytes()
+        if module_bytes and module_info is None:
+            self._degrade(
+                "module_code",
+                "seg1 module code could not be decoded; top-level expressions may be lost",
+                0,
+                lines,
+                0,
+            )
         top_lines = self._emit_module_top_level(module_info)
+        if module_info is not None and not top_lines and self._module_has_top_level_code():
+            self._degrade(
+                "module_code",
+                "seg1 module code contains top-level expressions but none were restored",
+                0,
+                lines,
+                0,
+            )
         if top_lines:
             if lines and lines[-1].strip():
                 lines.append("")
             lines.extend(top_lines)
 
+        if self.strict and self.degraded_warnings:
+            summary = "; ".join(f"{w['kind']}: {w['detail']}" for w in self.degraded_warnings)
+            raise DecompileError(f"lossy decompilation: {summary}")
         return "\n".join(lines)
 
     # ------------------------------------------------------------------
@@ -1506,6 +1637,8 @@ class LispGenerator:
             "localized_globals": set(),
         }
         lines = gen._render_block(spec, clean, 0, len(clean), 0)
+        for warning in gen.degraded_warnings:
+            self.degraded_warnings.append(warning)
         sanitized: List[str] = []
         bare_atom = re.compile(r"^[^\s()\";]+$")
         empty_form = re.compile(r"^\(\s*(?:progn|if|while|foreach)\s*\)$")
@@ -2222,6 +2355,7 @@ class LispGenerator:
     ) -> List[str]:
         lines: List[str] = []
         stack: List[str] = []
+        deferred_prefix: List[str] = []
         unresolved_ops: Set[str] = set()
         pending_logic: List[Dict[str, Any]] = []
         cond_state: Optional[Dict[str, Any]] = None
@@ -2313,6 +2447,26 @@ class LispGenerator:
                     te = pre_if["then_end"]
                     if te > pre_if["then_start"] and instructions[te - 1].op_name != "POP":
                         is_value_if = True
+                if deferred_prefix or (target_idx is not None and start <= target_idx):
+                    _early_loop = None
+                    if target_idx is not None and start <= target_idx:
+                        _early_loop = self._detect_loop(
+                            spec, instructions, offset_to_idx, i, target_idx, end, cond
+                        )
+                    if _early_loop and _early_loop.get("keyword") in ("foreach", "repeat"):
+                        deferred_prefix.clear()
+                        if _early_loop.get("keyword") == "repeat":
+                            while stack and str(stack[-1]) == "nil":
+                                stack.pop()
+                            while (
+                                stack
+                                and isinstance(stack[-1], _ExprMeta)
+                                and stack[-1].op_name == "SET_LOCAL"
+                            ):
+                                stack.pop()
+                    elif deferred_prefix:
+                        stack[:0] = deferred_prefix
+                        deferred_prefix.clear()
                 if not is_value_if:
                     flush_stack()
                 if target_idx is not None and start <= target_idx:
@@ -2403,6 +2557,13 @@ class LispGenerator:
                         continue
 
                 lines.append(self._statement_line(f";; unhandled branch {name}@0x{inst.offset:x}", indent))
+                self._degrade(
+                    "control-flow",
+                    f"unhandled branch {name} at 0x{inst.offset:x}",
+                    inst.offset,
+                    lines,
+                    indent,
+                )
                 i += 1
                 continue
 
@@ -2483,8 +2644,135 @@ class LispGenerator:
                     continue
                 args = pop_many(argc)
                 call_name = self._call_name(inst.operands[1], argc, spec, args)
-                stack.append(self._make_call_text(call_name, args))
+                call_text = self._make_call_text(call_name, args)
+                stack.append(
+                    _ExprMeta(
+                        call_text,
+                        op_name=name,
+                        idx=i,
+                        argc=argc,
+                        call_name=call_name,
+                        binder=(argc == 1 and self._is_binder_name(call_name)),
+                    )
+                )
             elif name == "EVAL" and inst.operands:
+                flags = inst.operands[1] if len(inst.operands) > 1 else 0
+                if flags == 7:
+                    n_bare = int(inst.operands[0]) if inst.operands else 0
+                    # Locate the instruction immediately preceding this EVAL,
+                    # skipping any no-op cleanup bytes emitted after let binders.
+                    prev_idx = i - 1
+                    while prev_idx >= start and instructions[prev_idx].op_name in (
+                        "NIL",
+                        "NOP",
+                        "NOP_ALT",
+                        "NOP_ALT2",
+                        "PUSH_VALUE",
+                    ):
+                        prev_idx -= 1
+                    top = stack[-1] if stack else None
+                    is_let = bool(
+                        isinstance(top, _ExprMeta)
+                        and top.binder
+                        and top.op_name in ("USUBR", "FUNC")
+                        and top.argc == 1
+                        and top.idx <= prev_idx
+                    )
+                    if not is_let and n_bare == 0 and not stack and prev_idx < start:
+                        is_let = True  # empty `(let () ...)` at block start
+                    if is_let:
+                        binders_rev: List[_ExprMeta] = []
+                        while (
+                            stack
+                            and isinstance(stack[-1], _ExprMeta)
+                            and stack[-1].binder
+                            and stack[-1].op_name in ("USUBR", "FUNC")
+                            and stack[-1].argc == 1
+                            and stack[-1].idx < i
+                        ):
+                            binders_rev.append(stack.pop())  # type: ignore[arg-type]
+                        binders = list(reversed(binders_rev))
+                        bare_entries: List[str] = []
+                        for _ in range(n_bare):
+                            if not stack:
+                                break
+                            entry = stack.pop()
+                            if isinstance(entry, _ExprMeta) and entry.binder:
+                                stack.append(entry)
+                                break
+                            bare_entries.append(str(entry))
+                        binding_items: List[str] = []
+                        for bare_name in bare_entries:
+                            name_txt = bare_name.strip()
+                            if re.match(r"^[^\s()\";]+$", name_txt):
+                                binding_items.append(name_txt)
+                            else:
+                                binding_items.append(f"({name_txt} nil)")
+                        for binder_expr in binders:
+                            binding_items.append(str(binder_expr))
+                        # Delimit a simple let body up to its terminating POP.
+                        # Control flow / nested constructs are explicitly
+                        # degraded instead of silently emitting wrong code.
+                        body_pop: Optional[int] = None
+                        body_end = end
+                        safe = True
+                        for k in range(i + 1, end):
+                            op_k = instructions[k].op_name
+                            if op_k == "POP":
+                                body_pop = k
+                                break
+                            if op_k in (
+                                "JMP32_IFNOT",
+                                "JMP16_IF",
+                                "JMP16_IF_ALT",
+                                "JMP16_IFNOT",
+                                "JMP16_IFNOT_ALT",
+                                "JUMP",
+                                "JUMP_ALT",
+                                "COND_OR",
+                                "COND_AND",
+                                "EXIT_IF_NOT_ZERO",
+                                "EXIT_IF_ZERO",
+                                "INIT_ARGS",
+                                "DEFUN",
+                                "DEFUN_ALT",
+                            ):
+                                safe = False
+                                break
+                            if (
+                                instructions[k].op_name == "EVAL"
+                                and len(instructions[k].operands) > 1
+                                and instructions[k].operands[1] == 7
+                            ):
+                                safe = False
+                                break
+                        if safe and body_pop is not None:
+                            body_end = body_pop
+                        elif safe and body_pop is None:
+                            # Tail let (no trailing POP): body extends to block end
+                            # (CLEAR_ARGS/END_DEFUN no-ops are ignored by renderer).
+                            body_end = end
+                        if safe:
+                            body_lines = self._render_block(spec, instructions, i + 1, body_end, indent + 1)
+                            meaningful = [
+                                ln for ln in body_lines if ln.strip() and not ln.strip().startswith(";;")
+                            ]
+                            header = " ".join(binding_items)
+                            lines.append(f"{'  ' * indent}(let ({header})")
+                            if meaningful:
+                                lines.extend(body_lines)
+                            else:
+                                lines.append(f"{'  ' * (indent + 1)}nil")
+                            lines.append(f"{'  ' * indent})")
+                            i = body_pop + 1 if body_pop is not None else end
+                            continue
+                        detail = (
+                            f"let at 0x{inst.offset:x} could not be delimited safely "
+                            f"(bindings: {', '.join(binding_items) or '()'})"
+                        )
+                        self._degrade("control-flow", detail, inst.offset, lines, indent)
+                        i += 1
+                        continue
                 args = pop_many(inst.operands[0] + 1)
                 stack.append(self._make_call_text("eval", args))
             elif name == "CONS":
@@ -2504,7 +2792,14 @@ class LispGenerator:
                 target = self._local_name(inst.operands[0], spec)
                 if expr and expr != target:
                     spec["slot_expr_map"][target] = expr
-                stack.append(f"(setq {target} {expr})")
+                stack.append(
+                    _ExprMeta(
+                        f"(setq {target} {expr})",
+                        op_name="SET_LOCAL",
+                        idx=i,
+                        call_name=target,
+                    )
+                )
             elif name == "CLEAR_LOCAL" and inst.operands:
                 target = self._local_name(inst.operands[0], spec)
                 stack.append(f"(setq {target} nil)")
@@ -2520,6 +2815,21 @@ class LispGenerator:
                     lines.append(self._statement_line(expr, indent))
             elif name == "INIT_ARGS" and inst.operands:
                 consumed = pop_many((inst.operands[0] // 2) * 2)
+                # Keep only the trailing loop-setup expression (foreach list
+                # stored into a local slot) deferred: if a loop is recognized
+                # at the following branch, the loop header already represents
+                # it; otherwise it is flushed as a statement. Earlier unrelated
+                # statements stay flushable before the loop.
+                split = len(stack)
+                while (
+                    split > 0
+                    and isinstance(stack[split - 1], _ExprMeta)
+                    and stack[split - 1].op_name == "SET_LOCAL"
+                ):
+                    split -= 1
+                if split < len(stack):
+                    deferred_prefix.extend(stack[split:])
+                    del stack[split:]
                 flush_stack()
             elif name == "END_DEFUN_CLEANUP" and inst.operands:
                 dropped = pop_many(inst.operands[0] + 2)
@@ -2591,10 +2901,14 @@ class LispGenerator:
                 unresolved_ops.add(name)
             i += 1
 
+        if deferred_prefix:
+            stack[:0] = deferred_prefix
+            deferred_prefix.clear()
         flush_stack()
         if unresolved_ops:
             note = ", ".join(sorted(unresolved_ops))
             lines.append(self._statement_line(f";; unhandled opcodes: {note}", indent))
+            self._degrade("opcodes", f"unhandled opcodes: {note}", 0, lines, indent)
         return lines
 
     def _emit_progn(self, body_lines: List[str], indent: int) -> List[str]:
@@ -3723,7 +4037,9 @@ class _ModuleLispGenerator(LispGenerator):
 
 
 class Fas4Decompiler:
-    def decompile(self, filepath: str, output_path: Optional[str] = None) -> str:
+    def decompile(
+        self, filepath: str, output_path: Optional[str] = None, strict: bool = False
+    ) -> str:
         parser = Fas4Parser()
         fas = parser.parse(filepath)
         _stub = detect_layout(fas) == "compact"
@@ -3738,7 +4054,8 @@ class Fas4Decompiler:
         cf = ControlFlowAnalyzer(instructions, fas.function_catalog, function_names=extract_stub_function_names(fas))
         functions = cf.find_functions()
         gen = LispGenerator(fas)
-        code = gen.generate(functions, filepath)
+        code = gen.generate(functions, filepath, strict=strict)
+        self.last_warnings = list(gen.degraded_warnings)
         if output_path is None:
             base = os.path.splitext(filepath)[0]
             output_path = base + "_decompiled.lsp"

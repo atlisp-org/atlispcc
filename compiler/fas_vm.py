@@ -415,6 +415,49 @@ class FasVM:
         self.output = io.StringIO()
         return out
 
+    def _current_error_handler(self) -> Any:
+        """Resolve the AutoLISP ``*error*`` handler (dynamic/global/function)."""
+        key = "*ERROR*"
+        stack = self.dyn.get(key)
+        if stack:
+            value = stack[-1]
+            if value is None:
+                return None
+            if isinstance(value, (FunctionValue, UserClosure)):
+                return value
+            if isinstance(value, str):
+                return value
+            if isinstance(value, LSymbol):
+                return self._resolve_function(value, 1)
+            return None
+        if key in self.globals:
+            value = self.globals.get(key)
+            if value is None:
+                return None
+            if isinstance(value, (FunctionValue, UserClosure)):
+                return value
+            if isinstance(value, str):
+                return value
+            if isinstance(value, LSymbol):
+                return self._resolve_function(value, 1)
+            return None
+        return self._resolve_function(LSymbol("*ERROR*"), 1)
+
+    def invoke_error_handler(self, message: str) -> None:
+        """Invoke ``*error*`` on an uncaught VM error without recursing."""
+        if getattr(self, "_in_error_handler", False):
+            return
+        handler = self._current_error_handler()
+        if handler is None:
+            return
+        self._in_error_handler = True
+        try:
+            self._call_value(handler, [message])
+        except Exception:  # noqa: BLE001
+            pass
+        finally:
+            self._in_error_handler = False
+
     def load_fas(self, path: str) -> Dict[str, Any]:
         """Parse and load a ``.fas`` file; execute its module top-level code."""
         from compiler.fas_verify import verify_fas
@@ -1190,29 +1233,27 @@ class FasVM:
         if not hasattr(self, "_frame_added"):
             self._frame_added = []
 
-        # pre-scan function for LET binding symbols: unknown USUBR(1, sym)
-        # where sym is also referenced via PUSH_VALUE/SETQ_G in the function.
+        # pre-scan for LET binding symbols: unknown USUBR(1, sym) where sym is
+        # also referenced via PUSH_VALUE/SETQ_G in the same code stream.  Run
+        # for both function bodies and seg1 module-code top-level expressions.
         let_binders: set = set()
-        if function_info is not None:
-            used_vars: set = set()
-            for ins in instructions:
-                if ins.op_name in ("PUSH_VALUE", "SETQ_G") and ins.operands and ins.size >= 3:
-                    nm = decoder.symbol_name(ins.operands[0], module=module)
-                    if nm:
-                        used_vars.add(nm.upper())
-            for idx_ins, ins in enumerate(instructions):
-                if ins.op_name in ("USUBR", "FUNC") and len(ins.operands) >= 2:
-                    if int(ins.operands[0]) == 1:
-                        target = decoder.callable_name_or_value(ins.operands[1], module=module)
-                        tname = (
-                            target.name
-                            if isinstance(target, LSymbol)
-                            else (target if isinstance(target, str) else None)
-                        )
-                        if tname and tname.upper() in used_vars:
-                            low = tname.lower()
-                            if low not in self.functions and low not in self._builtins:
-                                let_binders.add(idx_ins)
+        used_vars: set = set()
+        for ins in instructions:
+            if ins.op_name in ("PUSH_VALUE", "SETQ_G") and ins.operands and ins.size >= 3:
+                nm = decoder.symbol_name(ins.operands[0], module=module)
+                if nm:
+                    used_vars.add(nm.upper())
+        for idx_ins, ins in enumerate(instructions):
+            if ins.op_name in ("USUBR", "FUNC") and len(ins.operands) >= 2:
+                if int(ins.operands[0]) == 1:
+                    target = decoder.callable_name_or_value(ins.operands[1], module=module)
+                    tname = (
+                        target.name if isinstance(target, LSymbol) else (target if isinstance(target, str) else None)
+                    )
+                    if tname and tname.upper() in used_vars:
+                        low = tname.lower()
+                        if low not in self.functions and low not in self._builtins:
+                            let_binders.add(idx_ins)
 
         repeat_cmp_idxs: set = set()
         for _i in range(len(instructions) - 1):
@@ -2122,11 +2163,8 @@ class FasVM:
         def _strcase(args):
             s = str(args[0])
             mode = args[1] if len(args) > 1 else None
-            if mode is None:
-                return s.upper()
-            if isinstance(mode, LSymbol):
-                return s.upper() if mode.name.upper() == "T" else s.lower()
-            return s.lower() if mode == "lower" else s.upper()
+            # AutoLISP: default uppercase; non-nil flag (usually T) -> lowercase
+            return s.lower() if truthy(mode) else s.upper()
 
         @reg(["strleft", "strtrim", "strright"])
         def _old_str(args):
@@ -2246,6 +2284,109 @@ class FasVM:
         def _list_to_str(args):
             vals = list_to_py(args[0] if args else None)
             return "".join(chr(int(v) & 0xFF) for v in vals)
+
+        @reg(["vl-string-elt"])
+        def _str_elt(args):
+            s = args[0] if args else None
+            pos = args[1] if len(args) > 1 else None
+            if isinstance(s, str) and isinstance(pos, int) and 0 <= pos < len(s):
+                return ord(s[pos])
+            return None
+
+        @reg(["vl-string-position"])
+        def _str_position(args):
+            code = args[0] if args else None
+            s = args[1] if len(args) > 1 else None
+            start = args[2] if len(args) > 2 and isinstance(args[2], int) else 0
+            from_end = bool(args[3]) if len(args) > 3 else False
+            if isinstance(code, str) and len(code) == 1:
+                code = ord(code)
+            if not isinstance(s, str) or not isinstance(code, int) or not (0 <= code <= 0x10FFFF):
+                return None
+            ch = chr(code)
+            start = max(0, min(len(s), start))
+            if from_end:
+                pos = s.rfind(ch, start)
+            else:
+                pos = s.find(ch, start)
+            return pos if pos >= 0 else None
+
+        @reg(["vl-string-mismatch"])
+        def _str_mismatch(args):
+            s1 = args[0] if args else None
+            s2 = args[1] if len(args) > 1 else None
+            p1 = args[2] if len(args) > 2 and isinstance(args[2], int) else 0
+            p2 = args[3] if len(args) > 3 and isinstance(args[3], int) else 0
+            ignore_case = bool(args[4]) if len(args) > 4 else False
+            if not (isinstance(s1, str) and isinstance(s2, str)):
+                return 0
+            i = max(0, p1)
+            j = max(0, p2)
+            count = 0
+            while i < len(s1) and j < len(s2):
+                a, b = s1[i], s2[j]
+                same = a.lower() == b.lower() if ignore_case else a == b
+                if not same:
+                    break
+                count += 1
+                i += 1
+                j += 1
+            return count
+
+        @reg(["vl-string-translate"])
+        def _str_translate(args):
+            source = args[0] if args else None
+            target = args[1] if len(args) > 1 else None
+            text = args[2] if len(args) > 2 else None
+            if not (isinstance(source, str) and isinstance(target, str) and isinstance(text, str)):
+                return text if isinstance(text, str) else ""
+            mapping: Dict[str, Optional[str]] = {}
+            for i, ch in enumerate(source):
+                if ch not in mapping:
+                    mapping[ch] = target[i] if i < len(target) else None
+            out: List[str] = []
+            for ch in text:
+                if ch in mapping:
+                    rep = mapping[ch]
+                    if rep is not None:
+                        out.append(rep)
+                else:
+                    out.append(ch)
+            return "".join(out)
+
+        @reg(["vl-list*"])
+        def _list_star(args):
+            if not args:
+                return None
+            acc = args[-1]
+            for item in reversed(args[:-1]):
+                if acc is None:
+                    acc = [item]
+                elif isinstance(acc, list):
+                    acc = [item] + acc
+                else:
+                    acc = Cons(item, acc)
+            return acc
+
+        @reg(["vl-list-length"])
+        def _list_length(args):
+            vals = args[0] if args else None
+            if vals is None:
+                return 0
+            if isinstance(vals, list):
+                return len(vals)
+            if isinstance(vals, Cons):
+                n = 0
+                cur: Any = vals
+                while isinstance(cur, Cons):
+                    n += 1
+                    cur = cur.cdr
+                return n if cur is None else None
+            return None
+
+        @reg(["vl-stringp"])
+        def _stringp(args):
+            return True if args and isinstance(args[0], str) else None
 
         @reg(["vl-position"])
         def _vl_position(args):
@@ -2500,56 +2641,156 @@ class FasVM:
             return None
 
         # register aliases for legacy names
-        B["vl-list-length"] = B.get("length", lambda a: len(list_to_py(a[0])))
         B["vl-string-left-trim"] = B["vl-string-left-trim"] if "vl-string-left-trim" in B else B["vl-string-trim"]
         # fix earlier placeholder str funcs (overwritten above)
         return B
 
 
-def _wcmatch(text: str, pattern: str) -> bool:
-    """Small AutoLISP wcmatch implementation (case-insensitive)."""
-    pat = pattern
-    # translate AutoLISP wildcards to regex
-    out = ["^"]
+def _wc_split_patterns(pattern: str) -> List[str]:
+    """Split comma-separated wcmatch alternatives (inside ``[]`` not split)."""
+    parts: List[str] = []
+    start = 0
     i = 0
-    while i < len(pat):
-        ch = pat[i]
-        if ch == "*":
-            out.append(".*")
-        elif ch == "?":
-            out.append(".")
-        elif ch == "#":
-            out.append("[0-9]")
-        elif ch == "@":
-            out.append("[A-Za-z]")
-        elif ch == ".":
-            out.append(r"\.")
+    n = len(pattern)
+    in_class = False
+    while i < n:
+        ch = pattern[i]
+        if ch in ("`", "\\"):
+            i += 2
         elif ch == "[":
-            j = pat.find("]", i + 1)
-            if j < 0:
-                out.append(r"\[")
-            else:
-                cls = pat[i + 1 : j]
-                if cls.startswith("~"):
-                    out.append("[^" + re.escape(cls[1:]) + "]")
-                else:
-                    out.append("[" + cls + "]")
-                i = j
-        elif ch == "~":
-            # not the following pattern
-            out.append("")
-        elif ch == "`":
+            in_class = True
             i += 1
-            if i < len(pat):
-                out.append(re.escape(pat[i]))
+        elif ch == "]":
+            in_class = False
+            i += 1
+        elif ch == "," and not in_class:
+            parts.append(pattern[start:i])
+            i += 1
+            start = i
         else:
-            out.append(re.escape(ch))
-        i += 1
-    out.append("$")
-    try:
-        return re.match("".join(out), text, re.IGNORECASE) is not None
-    except re.error:
+            i += 1
+    parts.append(pattern[start:])
+    return parts
+
+
+def _wc_compile(pattern: str) -> Tuple[bool, List[Any]]:
+    """Compile one AutoLISP wildcard pattern to ``(negate, tokens)``."""
+    negate = False
+    i = 0
+    n = len(pattern)
+    if n > 0 and pattern[0] == "~":
+        negate = True
+        i = 1
+    tokens: List[Any] = []
+    while i < n:
+        ch = pattern[i]
+        if ch in ("`", "\\"):
+            if i + 1 < n:
+                tokens.append(("literal", pattern[i + 1]))
+                i += 2
+            else:
+                i += 1
+        elif ch == "*":
+            tokens.append(("star",))
+            i += 1
+        elif ch == "?":
+            tokens.append(("any",))
+            i += 1
+        elif ch == "#":
+            tokens.append(("digit",))
+            i += 1
+        elif ch == "@":
+            tokens.append(("alpha",))
+            i += 1
+        elif ch == ".":
+            tokens.append(("nonalnum",))
+            i += 1
+        elif ch == "[":
+            j = i + 1
+            neg = False
+            if j < n and pattern[j] == "~":
+                neg = True
+                j += 1
+            ranges: List[Tuple[str, str]] = []
+            chars: List[str] = []
+            closed = False
+            while j < n:
+                c = pattern[j]
+                if c == "]":
+                    closed = True
+                    j += 1
+                    break
+                if c in ("`", "\\"):
+                    if j + 1 < n:
+                        chars.append(pattern[j + 1])
+                        j += 2
+                    else:
+                        j += 1
+                    continue
+                if j + 2 < n and pattern[j + 1] == "-" and pattern[j + 2] != "]":
+                    ranges.append((c, pattern[j + 2]))
+                    j += 3
+                else:
+                    chars.append(c)
+                    j += 1
+            if closed:
+                tokens.append(("class", neg, ranges, chars))
+                i = j
+            else:
+                tokens.append(("literal", "["))
+                i += 1
+        else:
+            tokens.append(("literal", ch))
+            i += 1
+    return negate, tokens
+
+
+def _wc_match_tokens(tokens: List[Any], text: str) -> bool:
+    from functools import lru_cache
+
+    n_tok = len(tokens)
+
+    @lru_cache(maxsize=None)
+    def m(ti: int, si: int) -> bool:
+        if ti >= n_tok:
+            return si >= len(text)
+        tok = tokens[ti]
+        kind = tok[0]
+        if kind == "star":
+            return any(m(ti + 1, k) for k in range(si, len(text) + 1))
+        ch = text[si] if si < len(text) else None
+        if ch is None:
+            return False
+        if kind == "any":
+            return m(ti + 1, si + 1)
+        if kind == "digit":
+            return ch.isdigit() and m(ti + 1, si + 1)
+        if kind == "alpha":
+            return ch.isalpha() and m(ti + 1, si + 1)
+        if kind == "nonalnum":
+            return (not ch.isalnum()) and m(ti + 1, si + 1)
+        if kind == "literal":
+            return ch == tok[1] and m(ti + 1, si + 1)
+        if kind == "class":
+            _kind, neg, ranges, chars = tok
+            hit = (ch in chars) or any(lo <= ch <= hi for lo, hi in ranges)
+            if neg:
+                hit = not hit
+            return hit and m(ti + 1, si + 1)
         return False
+
+    return m(0, 0)
+
+
+def _wc_match_one(pattern: str, text: str) -> bool:
+    negate, tokens = _wc_compile(pattern)
+    hit = _wc_match_tokens(tokens, text)
+    return (not hit) if negate else hit
+
+
+def _wcmatch(text: str, pattern: str) -> bool:
+    """AutoLISP ``wcmatch`` (case-sensitive, comma alternatives, classes)."""
+    return any(_wc_match_one(pat, text) for pat in _wc_split_patterns(pattern))
 
 
 # ---------------------------------------------------------------------------
@@ -2582,8 +2823,10 @@ def run_fas_files(
             lines.append("=> " + format_value(val) + "\n")
         return 0, "".join(lines), ""
     except FasVMError as exc:
+        vm.invoke_error_handler(str(exc))
         out = vm.clear_output()
         return 1, out + "".join(lines), f"Error: {exc}\n"
     except Exception as exc:  # noqa: BLE001
+        vm.invoke_error_handler(str(exc))
         out = vm.clear_output()
         return 1, out + "".join(lines), f"Error: {type(exc).__name__}: {exc}\n"

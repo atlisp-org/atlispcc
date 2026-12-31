@@ -105,7 +105,7 @@ atlispcc decompile <input.fas> [output.lsp]                      # 反编译 FAS
 atlispcc disasm <input.fas> [output.lasm]                        # 反汇编 FAS → 字节码指令列表
 atlispcc asm <input.lasm> [output.fas]                           # 汇编 .lasm → FAS
 atlispcc validate <input.lsp>                                     # 验证
-atlispcc check|verify <paths...> [--json] [--sarif] [--strict]    # 源码/产物统一检查门禁
+atlispcc verify|check <paths...> [--json] [--sarif] [--strict]   # 源码/产物安全门禁（verify 别名）
 atlispcc run <file.lsp|file.fas...> [--eval EXPR] [--print]       # 无 CAD 执行（.lsp=SBCL engine；.fas=FAS VM）
 atlispcc test <files|dirs...> [--json] [--stop-on-error]          # 无 CAD 测试（assert*，FAS 直接 VM）
 atlispcc vm <file.fas|.zelx|.vlx> [--eval EXPR] [--print] [--diff SOURCE] [--json]  # 直接执行 FAS 字节码 / 与源码对比
@@ -305,12 +305,18 @@ atlispcc check app.lsp --strict       # warning 也算失败
   `unused-variable`、`duplicate-definition`、`dangerous-call/command`
 - `.fas`：`verify_fas`（UNK 误解析、符号越界、局部变量、指令流完整性、seg1 gvar 可重建）；
   空模块（纯注释/空文件）合法放行；
-- `.zelx`：恢复为临时 `.fas` 后验证；`.vlx`：结构校验 + 逐个 FAS 成员验证；
+- `.zelx`：恢复为临时 `.fas` 后验证；`.vlx`：结构校验 + 逐个 FAS 成员验证
+  （成员结果在 `info.members` 与顶层 `errors`/`warnings` 中均可见）；
 - 宽格式判定与编译器一致（`nsyms > 256` 或符号槽总数 >256）；
-- 输出文本 / JSON（`warning_details`/`error_details` 含位置）/ SARIF 2.1.0
-  （`physicalLocation.region` 含真实 `startLine/startColumn/endLine/endColumn`）；
+- 输出文本 / JSON（`warning_details`/`error_details` 含位置或字节码 `offset`/`op`
+  与诊断 `code`，如 `unk-opcode`、`symbol-out-of-range`、`local-index`）/ SARIF 2.1.0
+  （源码 `physicalLocation.region` 含真实 `startLine/startColumn/endLine/endColumn`，
+  字节码问题带 `properties.byteOffset`/`opcode`）；
+- 退出码：`0` 通过，`1` 存在致命校验问题（`--strict` 时 warning 也算失败），
+  `2` 用法/IO 错误（文件不存在、不支持的扩展名、读取失败）；
+- `verify` 是 `check` 的别名；JSON 报告的 `command` 字段会记录实际子命令名；
   警告可通过 `--strict` 升级为失败。
-- 注意：加载未经校验的坏 FAS 可能导致 CAD 访问冲突（0xC0000005），建议加载前先过 `check`。
+- 注意：加载未经校验的坏 FAS 可能导致 CAD 访问冲突（0xC0000005），建议加载前先过 `verify`/`check`。
 
 ### diff — 结构化产物/源码对比
 

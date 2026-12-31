@@ -133,3 +133,130 @@ def test_engine_vl_builtins(tmp_path, capsys):
     )
     assert run_tests_cli([str(src)]) == 0
     assert "[PASS]" in capsys.readouterr().out
+
+
+def test_engine_exception_semantics(tmp_path, capsys):
+    src = tmp_path / "exc.lsp"
+    src.write_text(
+        "(setq *seen* nil)\n"
+        "(defun *error* (m) (setq *seen* m))\n"
+        '(setq e (vl-catch-all-apply \'/ \'(1 0)))\n'
+        "(assert (vl-catch-all-error-p e))\n"
+        '(assert (> (strlen (vl-catch-all-error-message e)) 0))\n'
+        "(assert-equal 42 (vl-catch-all-apply \'(lambda (x) (* x 2)) \'(21)))\n"
+        '(defun boom (m) (error m))\n'
+        '(setq e2 (vl-catch-all-apply \'boom \'("kaput")))\n'
+        "(assert (vl-catch-all-error-p e2))\n"
+        '(assert (wcmatch (vl-catch-all-error-message e2) "*kaput*"))\n'
+        "(assert-nil *seen*)\n",
+        encoding="utf-8",
+    )
+    assert run_tests_cli([str(src)]) == 0
+    assert "[PASS]" in capsys.readouterr().out
+
+    # Uncaught error invokes the global *error* handler.
+    err = tmp_path / "uncaught.lsp"
+    err.write_text(
+        '(defun *error* (m) (princ "HANDLED:") (princ m))\n'
+        '(error "bang")\n',
+        encoding="utf-8",
+    )
+    rc = run_cli([str(err)])
+    assert rc == 1
+    assert "HANDLED:bang" in capsys.readouterr().out
+
+
+def test_engine_extended_vlisp_builtins(tmp_path, capsys):
+    src = tmp_path / "vl2.lsp"
+    src.write_text(
+        '(assert-equal 98 (vl-string-elt "abc" 1))\n'
+        '(assert-nil (vl-string-elt "abc" 5))\n'
+        '(assert-equal 2 (vl-string-position 99 "abcde"))\n'
+        '(assert-equal 4 (vl-string-position 97 "abaca" 0 T))\n'
+        '(assert-equal 3 (vl-string-mismatch "abcdef" "abcxyz"))\n'
+        '(assert-equal 4 (vl-string-mismatch "ABCd" "abcD" 0 0 T))\n'
+        '(assert-equal "abc" (vl-string-translate "`;$" "" "a`b;c"))\n'
+        '(assert-equal "aXcY" (vl-string-translate "bd" "XY" "abcd"))\n'
+        "(assert (vl-consp \'(1 2)))\n"
+        "(assert-nil (vl-consp nil))\n"
+        '(assert (vl-stringp "x"))\n'
+        '(assert-equal "ABC" (strcase "abc"))\n'
+        '(assert-equal "abc" (strcase "ABC" T))\n'
+        "(assert-equal 3 (vl-list-length \'(1 2 3)))\n"
+        "(assert-nil (vl-list-length \'(1 . 2)))\n"
+        "(assert (equal \'(1 2 3) (vl-list* 1 2 \'(3))))\n"
+        "(assert (equal \'(2 3) (vl-member-if \'numberp \'(a 2 3))))\n"
+        "(assert (equal \'(2 3) (vl-member-if-not \'symbolp \'(a 2 3))))\n"
+        '(assert (wcmatch "abc" "a[a-z]c"))\n'
+        '(assert (wcmatch "aZc" "a[~a-z]c"))\n'
+        '(assert (wcmatch "HTTP://x" "HTTP://*,HTTPS://*"))\n'
+        '(assert-nil (wcmatch "ABC" "abc"))\n'
+        '(assert (wcmatch "foo.txt" "~*.bak"))\n',
+        encoding="utf-8",
+    )
+    assert run_tests_cli([str(src)]) == 0
+    assert "[PASS]" in capsys.readouterr().out
+
+
+def test_engine_let_set_top_level_builtins(tmp_path, capsys):
+    src = tmp_path / "let_set.lsp"
+    src.write_text(
+        "(setq *a* 5)\n"
+        "(let ((x 2) (y 3)) (setq *b* (+ x y)))\n"
+        "(set 'legacy *a*)\n",
+        encoding="utf-8",
+    )
+    rc = run_cli([str(src)], evals=["(list *a* *b* legacy)"])
+    assert rc == 0
+    assert "=> (5 5 5)" in capsys.readouterr().out
+
+
+def test_engine_cross_eval_top_level_decompile(tmp_path, capsys):
+    """compile→decompile→engine evaluation matches the original source."""
+    from compiler.roundtrip import roundtrip
+    from compiler.engine_cmd import run_engine
+
+    src_text = (
+        '(setq *version* "1.0")\n'
+        "(defun add (a b) (+ a b))\n"
+        "(setq *sum* (add 2 3))\n"
+        '(princ "ready")\n'
+        "(if (> *sum* 4) (setq *big* T) (setq *big* nil))\n"
+        "(setq *i* 0)\n"
+        "(while (< *i* 3) (setq *i* (1+ *i*)))\n"
+        "(setq *s* 0)\n"
+        "(foreach x '(1 2 3) (setq *s* (+ *s* x)))\n"
+        "(setq *n* 0)\n"
+        "(repeat 2 (setq *n* (1+ *n*)))\n"
+        "(let ((x 2) (y 3)) (setq *b* (+ x y)))\n"
+        "(set 'legacy *sum*)\n"
+    )
+    decompiled, report, err = roundtrip(src_text, pipeline="cli")
+    assert err is None and report["ok"] is True
+    assert "DEGRADED" not in decompiled
+
+    orig = tmp_path / "orig.lsp"
+    dec = tmp_path / "dec.lsp"
+    orig.write_text(src_text, encoding="utf-8")
+    dec.write_text(decompiled, encoding="utf-8")
+    evals = [
+        "*version*",
+        "*sum*",
+        "*big*",
+        "*i*",
+        "*s*",
+        "*n*",
+        "*b*",
+        "legacy",
+        "(add 4 5)",
+    ]
+    rc1, out1, err1, _ = run_engine([str(orig)], evals=evals)
+    rc2, out2, err2, _ = run_engine([str(dec)], evals=evals)
+    assert rc1 == 0, err1
+    assert rc2 == 0, err2
+    assert out1 == out2
+
+    # Also exercise the CLI path on the decompiled source itself.
+    rc = run_cli([str(dec)], evals=["(list *version* *sum* *big* *i* *s* *n* *b*)", "legacy"])
+    assert rc == 0
+    assert "=> (1.0 5 T 3 6 2 5)" in capsys.readouterr().out

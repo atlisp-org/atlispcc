@@ -401,3 +401,205 @@ def test_link_merges_top_level_chinese_strings():
         for p in (f1, f2, out):
             if os.path.exists(p):
                 os.unlink(p)
+
+
+# ── P1-5: control-flow (if/while/let/foreach) + command registration ──────
+
+def test_link_merges_foreach_top_level():
+    """Top-level foreach blocks from multiple files merge and execute in order."""
+    from compiler.fas_vm import run_fas_files
+
+    src1 = (
+        "(setq *items* nil)\n"
+        "(foreach x (list 1 2 3) (setq *items* (cons x *items*)))\n"
+        "(defun ma () *items*)\n"
+    )
+    src2 = (
+        "(setq *sum* 0)\n"
+        "(foreach y (list 4 5) (setq *sum* (+ *sum* y)))\n"
+        "(defun mb () *sum*)\n"
+    )
+    f1, f2 = _compile(src1), _compile(src2)
+    out = _tmp_fas("foreach")
+    try:
+        link_fas([f1, f2], out, merge_top_level=True)
+        rc, stdout, err = run_fas_files([out], evals=["(ma)", "(mb)"])
+        assert rc == 0, err
+        assert "=> (3 2 1)" in stdout
+        assert "=> 9" in stdout
+    finally:
+        for p in (f1, f2, out):
+            if os.path.exists(p):
+                os.unlink(p)
+
+
+def test_link_merges_let_top_level():
+    """Top-level LET binders remap to merged module slots correctly."""
+    from compiler.fas_vm import run_fas_files
+
+    src1 = (
+        "(setq *v* 0)\n"
+        "(let ((y 4)) (setq *v* (+ y 1)))\n"
+        "(defun ma () *v*)\n"
+    )
+    src2 = (
+        "(setq *w* 0)\n"
+        "(let ((z 10)) (setq *w* (* z 2)))\n"
+        "(defun mb () *w*)\n"
+    )
+    f1, f2 = _compile(src1), _compile(src2)
+    out = _tmp_fas("let")
+    try:
+        link_fas([f1, f2], out, merge_top_level=True)
+        rc, stdout, err = run_fas_files([out], evals=["(ma)", "(mb)", "*v*", "*w*"])
+        assert rc == 0, err
+        assert "=> 5" in stdout
+        assert "=> 20" in stdout
+        # top-level let survives decompilation (roundtrip-friendly)
+        code = _decompile(out)
+        assert "(let ((y 4))" in code
+        assert "(let ((z 10))" in code
+    finally:
+        for p in (f1, f2, out):
+            if os.path.exists(p):
+                os.unlink(p)
+
+
+def test_link_merges_command_registration_groups():
+    """Command functions keep CAD vl-ACAD-defun registration after linking."""
+    from compiler.fas_vm import run_fas_files
+
+    src1 = (
+        '(setq *v* 1)\n'
+        '(defun c:hello () (princ "hello"))\n'
+        '(princ "top")\n'
+    )
+    src2 = (
+        '(defun helper () 42)\n'
+        '(setq *other* 7)\n'
+    )
+    f1, f2 = _compile(src1), _compile(src2)
+    out = _tmp_fas("cmd")
+    try:
+        link_fas([f1, f2], out, merge_top_level=True)
+        fas, modmap = _module_map(out)
+        from compiler.linker import _split_module_code
+
+        assert "VL-ACAD-DEFUN" in modmap, modmap
+        mc = _split_module_code(fas)
+        insts = Disassembler(short_subr=False).disassemble(mc, fas.nsyms)
+        vl_slot = modmap["VL-ACAD-DEFUN"]
+        cmd_slot = modmap["C:HELLO"]
+        # Command registration: PUSH_G c; USUBR(1, vl); PUSH_NIL; POP; PUSH_G c
+        has_cmd_reg = any(
+            inst.op_name == "USUBR"
+            and len(inst.operands) >= 2
+            and int(inst.operands[0]) == 1
+            and int(inst.operands[1]) == vl_slot
+            for inst in insts
+        )
+        assert has_cmd_reg, [(i.op_name, i.operands) for i in insts]
+        assert any(
+            inst.op_name == "PUSH_G"
+            and inst.operands
+            and int(inst.operands[0]) == cmd_slot
+            for inst in insts
+        )
+        rc, stdout, err = run_fas_files(
+            [out], evals=["(c:hello)", "(helper)", "*v*", "*other*"]
+        )
+        assert rc == 0, err
+        assert "hello=> hello" in stdout
+        assert "=> 42" in stdout
+        assert "=> 1" in stdout
+        assert "=> 7" in stdout
+    finally:
+        for p in (f1, f2, out):
+            if os.path.exists(p):
+                os.unlink(p)
+
+
+def test_link_merges_command_only_files_without_top_level():
+    """--merge-top-level still emits command registration when no top forms."""
+    from compiler.fas_vm import run_fas_files
+
+    src1 = '(defun c:one () (princ "1"))\n'
+    src2 = '(defun c:two () (princ "2"))\n'
+    f1, f2 = _compile(src1), _compile(src2)
+    out = _tmp_fas("cmdonly")
+    try:
+        link_fas([f1, f2], out, merge_top_level=True)
+        _fas, modmap = _module_map(out)
+        assert "VL-ACAD-DEFUN" in modmap, modmap
+        rc, stdout, err = run_fas_files([out], evals=["(c:one)", "(c:two)"])
+        assert rc == 0, err
+        assert "1=> 1" in stdout
+        assert "2=> 2" in stdout
+    finally:
+        for p in (f1, f2, out):
+            if os.path.exists(p):
+                os.unlink(p)
+
+
+def test_link_merges_mixed_control_flow_and_commands():
+    """Mixed if/while/foreach/let + command function merge with correct semantics."""
+    from compiler.fas_vm import run_fas_files
+
+    src1 = (
+        "(setq *v* 5)\n"
+        "(if *v* (setq *flag* 10) (setq *flag* 20))\n"
+        "(let ((y 2)) (setq *sum* (+ *v* y)))\n"
+        "(foreach i (list 1 2) (setq *sum* (+ *sum* i)))\n"
+        "(while (< *flag* 12) (setq *flag* (1+ *flag*)))\n"
+        '(defun c:show () (princ "cmd"))\n'
+        "(defun ma () (list *sum* *flag*))\n"
+    )
+    src2 = (
+        "(defun mb () 42)\n"
+        "(setq *other* 7)\n"
+    )
+    f1, f2 = _compile(src1), _compile(src2)
+    out = _tmp_fas("mixed")
+    try:
+        link_fas([f1, f2], out, merge_top_level=True)
+        rc, stdout, err = run_fas_files(
+            [out], evals=["(c:show)", "(ma)", "(mb)", "*other*"]
+        )
+        assert rc == 0, err
+        assert "cmd=> cmd" in stdout
+        assert "=> (10 12)" in stdout
+        assert "=> 42" in stdout
+        assert "=> 7" in stdout
+    finally:
+        for p in (f1, f2, out):
+            if os.path.exists(p):
+                os.unlink(p)
+
+
+def test_link_merges_mid_control_flow_between_defuns():
+    """Top-level control flow between defuns relocates branches across gaps."""
+    from compiler.fas_vm import run_fas_files
+
+    src1 = (
+        "(defun f1 () 1)\n"
+        "(setq *v* 1)\n"
+        "(if *v* (setq *flag* 10) (setq *flag* 20))\n"
+        "(defun f2 () *flag*)\n"
+    )
+    src2 = "(defun mb () 42)\n(setq *other* 7)\n"
+    f1, f2 = _compile(src1), _compile(src2)
+    out = _tmp_fas("midif")
+    try:
+        link_fas([f1, f2], out, merge_top_level=True)
+        rc, stdout, err = run_fas_files(
+            [out], evals=["(f1)", "(f2)", "(mb)", "*other*"]
+        )
+        assert rc == 0, err
+        assert "=> 1" in stdout
+        assert "=> 10" in stdout
+        assert "=> 42" in stdout
+        assert "=> 7" in stdout
+    finally:
+        for p in (f1, f2, out):
+            if os.path.exists(p):
+                os.unlink(p)
